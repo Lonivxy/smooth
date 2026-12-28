@@ -528,7 +528,7 @@ impl App {
             self.cancel(Tick::Stats);
         }
         // The second hand: a running timer, the 2FA codes on the bar, or a song that is being looked at.
-        let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
+        let home = self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Home | What::Music));
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
         let totp = bar && self.st.cfg.bar.order.contains(&Island::Totp);
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
@@ -581,7 +581,7 @@ impl App {
                     self.st.reload_totp(false);
                     self.dirty |= topic::CLOCK;
                 }
-                self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
+                self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Home | What::Music)) { topic::MEDIA } else { 0 };
             }
             Tick::Stats => {
                 let widget = match self.shown.panel.as_ref().map(|p| &p.what) {

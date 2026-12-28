@@ -40,6 +40,8 @@ pub enum What {
     Widget(Island),
     /// Gmail: list, one message, or a new one.
     Mail,
+    /// The full music player behind the bar's music pill.
+    Music,
     Weather,
     /// The windows of one app.
     Windows(String),

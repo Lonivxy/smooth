@@ -144,6 +144,18 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 _ => What::Clips,
             }
         }
+        "music" | "music-paused" | "music-empty" => {
+            if name == "music-paused" {
+                if let Some(t) = &mut st.track {
+                    t.playing = false;
+                }
+            }
+            if name == "music-empty" {
+                st.track = None;
+                st.cover = None;
+            }
+            What::Music
+        }
         "about" => {
             st.update = new_version(true);
             What::Settings(Page::About)
@@ -717,16 +729,84 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.attention.insert(61);
     st.switch = st.wins.iter().map(|w| w.hwnd).collect();
     st.selected = 1;
-    let mut cover = vec![];
-    for y in 0..96u32 {
-        for x in 0..96u32 {
-            let d = ((x as f32 - 60.0).hypot(y as f32 - 38.0) / 26.0).min(1.0);
-            cover.extend_from_slice(&[(150.0 - 70.0 * d) as u8, (120.0 + 60.0 * (1.0 - d)) as u8, (240.0 - 60.0 * d - y as f32 * 0.6) as u8, 255]);
+    // Made-up album art for previews: an aurora over a night ridge, large enough for the player.
+    const ART: u32 = 360;
+    let mut stars = Vec::new();
+    let mut seed = 0x51f15e5du32;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for _ in 0..95 {
+        let x = (rnd() as f32 / u32::MAX as f32) * ART as f32;
+        let y = (rnd() as f32 / u32::MAX as f32) * ART as f32 * 0.78;
+        let a = 0.25 + (rnd() as f32 / u32::MAX as f32) * 0.65;
+        stars.push((x, y, a));
+    }
+    let mut cover = Vec::with_capacity((ART * ART * 4) as usize);
+    for y in 0..ART {
+        let fy = y as f32 / ART as f32;
+        for x in 0..ART {
+            let fx = x as f32 / ART as f32;
+            // Deep indigo night sky, slightly lighter toward the horizon.
+            let mut r = 0.035 + 0.055 * (1.0 - fy).max(0.0) + 0.02 * fy;
+            let mut g = 0.045 + 0.04 * (1.0 - fy).max(0.0) + 0.095 * fy;
+            let mut b = 0.16 + 0.12 * (1.0 - fy).max(0.0) + 0.10 * fy;
+            // Stars, hidden lower down by haze.
+            for &(sx, sy, sa) in &stars {
+                let dx = x as f32 - sx;
+                let dy = y as f32 - sy;
+                if dx.abs() < 2.0 && dy.abs() < 2.0 {
+                    let k = (-(dx * dx + dy * dy) / 0.9).exp() * sa * (1.0 - fy * 0.6);
+                    r += k * 0.92;
+                    g += k * 0.94;
+                    b += k;
+                }
+            }
+            // Three soft aurora ribbons: teal, violet and a thin pale-green edge.
+            let fade = (fx * 1.15 + 0.15).clamp(0.0, 1.0).powf(0.7) * (1.0 - fx * 0.35);
+            let y1 = 0.31 + 0.10 * (fx * 4.3 + 0.8).sin() + 0.045 * (fx * 10.0).sin();
+            let a1 = (-((fy - y1) / 0.085).powi(2)).exp() * fade;
+            r += a1 * 0.10;
+            g += a1 * 0.72;
+            b += a1 * 0.58;
+            let y2 = 0.47 + 0.09 * (fx * 3.5 + 2.4).sin() + 0.05 * (fx * 7.8 + 0.4).cos();
+            let a2 = (-((fy - y2) / 0.075).powi(2)).exp() * fade;
+            r += a2 * 0.52;
+            g += a2 * 0.24;
+            b += a2 * 0.86;
+            let y3 = 0.195 + 0.06 * (fx * 5.4 + 1.6).sin();
+            let a3 = (-((fy - y3) / 0.045).powi(2)).exp() * fade;
+            r += a3 * 0.34;
+            g += a3 * 0.72;
+            b += a3 * 0.40;
+            // The low glow where the lights meet the ridge.
+            let glow = (-(((fx - 0.56) / 0.38).powi(2) + ((fy - 0.76) / 0.16).powi(2))).exp();
+            r += glow * 0.10;
+            g += glow * 0.24;
+            b += glow * 0.30;
+            // Harp-like ridge silhouette.
+            let ridge = 0.79 + 0.035 * (fx * 6.6 + 0.5).sin() + 0.022 * (fx * 15.0 + 1.2).sin() + 0.012 * (fx * 31.0).sin();
+            if fy > ridge {
+                let t = ((fy - ridge) / (1.0 - ridge).max(0.01)).clamp(0.0, 1.0);
+                let m = (0.86 + 0.12 * t).min(1.0);
+                let (mr, mg, mb) = (0.035 - 0.012 * t, 0.045 - 0.012 * t, 0.085 - 0.012 * t);
+                r = r * (1.0 - m) + mr * m;
+                g = g * (1.0 - m) + mg * m;
+                b = b * (1.0 - m) + mb * m;
+            }
+            // Touch of grain so gradients do not band.
+            let h = (x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263)).wrapping_mul(1274126177);
+            let grain = ((h >> 24) as f32 / 255.0 - 0.5) * 0.018;
+            let q = |v: f32| ((v + grain).clamp(0.0, 1.0) * 255.0).round() as u8;
+            cover.extend_from_slice(&[q(b), q(g), q(r), 255]);
         }
     }
-    let cover = Arc::new(Pixels { w: 96, h: 96, bgra: cover });
+    let cover = Arc::new(Pixels { w: ART, h: ART, bgra: cover });
     let tint = smooth_core::color::accent(&cover.rgba());
-    st.cover = Some((cover.clone(), Bitmap::new(96, 96, cover.bgra.clone()), tint));
+    st.cover = Some((cover.clone(), Bitmap::new(ART, ART, cover.bgra.clone()), tint));
     st.track = Some(os::media::Track {
         app: "MSEdge".into(),
         title: "Northern Lights".into(),
