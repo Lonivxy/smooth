@@ -78,11 +78,13 @@ impl GlassStyle {
         };
         let filter = || -> Result<CompositionBrush> {
             let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-            let mut input = src.cast::<IGraphicsEffectSource>()?;
-            if p.dark {
-                input = Effect::gamma(input, Palette::GLASS_GAIN, Palette::GLASS_POWER).cast()?;
-            }
-            let fx = Effect::saturation(input, if p.dark { 1.55 } else { 1.35 });
+            // Frosted glass: lift and flatten the host's blurred backdrop into a milky pastel
+            // wash and pull colour down instead of boosting it, so the surface reads as diffuse
+            // glass rather than clear tinted glass. `Palette::glass_sample` mirrors this curve
+            // for the offscreen renderer and tests.
+            let (range, power, offset, saturation) = p.glass_filter();
+            let lifted = Effect::gamma_offset(src.cast::<IGraphicsEffectSource>()?, range, power, offset);
+            let fx = Effect::saturation(lifted.cast()?, saturation);
             let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
             brush.SetSourceParameter(h!("behind"), &source)?;
             brush.cast()
@@ -92,10 +94,10 @@ impl GlassStyle {
             source
         } else {
             filter().unwrap_or_else(|_| {
-                // Without highlight compression, protect text on a white desktop.
+                // Without the frosted backdrop curve, keep enough body to protect text on white.
                 if p.dark {
                     for (_, color) in &mut body {
-                        color.a = color.a.max(0.70);
+                        color.a = color.a.max(0.78);
                     }
                 }
                 source

@@ -522,8 +522,8 @@ pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i
             .into_iter()
             .map(|(id, x, y, w, h)| {
                 let mut p = os::wallpaper::pixels(&os::wallpaper::current(x + w / 2, y + h / 2), (w / 8).max(1) as u32, (h / 8).max(1) as u32);
-                // The sample is already at 1/8 scale. Keep local colour at the bevel.
-                p.blur(4);
+                // The sample is already at 1/8 scale; blur 7 gives a soft ~56 px frosted falloff.
+                p.blur(7);
                 (id, p)
             })
             .collect();

@@ -146,41 +146,61 @@ pub struct Palette {
 }
 
 impl Palette {
-    // Compress highlights under white lettering while retaining midtones.
-    // The live compositor and the offscreen renderer use the same curve.
-    pub const GLASS_GAIN: f32 = 0.56;
-    pub const GLASS_POWER: f32 = 0.50;
+    // Frosted glass: the host's blurred backdrop is lifted towards a milky pastel and
+    // desaturated instead of being darkened and made vivid. The live compositor effect and the
+    // offscreen renderer use the same curve. These are the dark-theme values; the light theme
+    // uses a slightly stronger lift below.
+    pub const FROST_RANGE: f32 = 0.50;
+    pub const FROST_POWER: f32 = 0.68;
+    pub const FROST_OFFSET: f32 = 0.22;
+
+    /// `(amplitude, exponent, offset, saturation)` for the live backdrop filter.
+    pub fn glass_filter(&self) -> (f32, f32, f32, f32) {
+        if self.dark {
+            (Self::FROST_RANGE, Self::FROST_POWER, Self::FROST_OFFSET, 0.78)
+        } else {
+            (0.66, 0.78, 0.32, 0.76)
+        }
+    }
 
     pub fn glass_sample(&self, c: Color) -> Color {
-        let channel = |v: f32| if self.dark { Self::GLASS_GAIN * v.powf(Self::GLASS_POWER) } else { v };
+        let (range, power, offset, saturation) = self.glass_filter();
+        let channel = |v: f32| (offset + range * v.clamp(0.0, 1.0).powf(power)).clamp(0.0, 1.0);
         let (r, g, b) = (channel(c.r), channel(c.g), channel(c.b));
         let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let k = if self.dark { 1.55 } else { 1.35 };
-        let sat = |v: f32| (l + (v - l) * k).clamp(0.0, 1.0);
+        let sat = |v: f32| (l + (v - l) * saturation).clamp(0.0, 1.0);
         Color { r: sat(r), g: sat(g), b: sat(b), a: c.a }
     }
 
-    /// A soft reflection above the content area and a cooler return at the foot.
-    /// Keep the reading area dark enough even when the desktop behind it is white.
+    /// A milky, low-contrast frosted body. The top catches a little diffuse light instead of the
+    /// sharp glossy band of clear glass, and the foot settles slightly denser.
     pub fn glass_body(&self) -> [(f32, Color); 6] {
         let (top, bottom) = self.tint;
-        let light = if self.dark { 0.36 } else { 0.75 };
-        let lift = |c: Color, amount| c.mix(rgb(0xf1f9ff), amount).alpha(c.a);
+        let milk = if self.dark { rgb(0xc7d3e6) } else { Color::WHITE };
+        let light = if self.dark { 0.14 } else { 0.65 };
         let middle = top.mix(bottom, 0.55);
-        [(0.0, lift(top, light)), (0.05, lift(top, light * 0.20)), (0.16, top), (0.64, middle), (0.94, bottom), (1.0, lift(bottom, light * 0.72))]
+        let top_a = (top.a + 0.035).min(0.95);
+        [
+            (0.0, top.mix(milk, light).alpha(top_a)),
+            (0.10, top.mix(milk, light * 0.35).alpha(top.a)),
+            (0.34, top),
+            (0.68, middle),
+            (0.92, bottom),
+            (1.0, bottom.mix(milk, light * 0.45).alpha((bottom.a + 0.015).min(0.95))),
+        ]
     }
 
-    /// Light comes from the upper left and gathers again on the opposite lip.
+    /// A soft frosty rim: mostly diffuse white with only a whisper of direction and shade.
     pub fn glass_edge(&self, broad: bool) -> [(f32, Color); 6] {
         let white = Color::WHITE;
-        let ice = rgb(0xc9eaff);
-        let shade = rgb(0x162032);
+        let frost = rgb(0xdbe9ff);
+        let shade = rgb(0x1a2230);
         if broad {
-            let k = if self.dark { 1.0 } else { 0.68 };
-            [(0.0, white.alpha(0.22 * k)), (0.22, white.alpha(0.045 * k)), (0.43, shade.alpha(0.07)), (0.65, shade.alpha(0.16)), (0.83, ice.alpha(0.04 * k)), (1.0, ice.alpha(0.19 * k))]
+            let k = if self.dark { 1.0 } else { 0.75 };
+            [(0.0, white.alpha(0.15 * k)), (0.22, white.alpha(0.04 * k)), (0.44, shade.alpha(0.05)), (0.68, shade.alpha(0.10)), (0.86, frost.alpha(0.05 * k)), (1.0, frost.alpha(0.12 * k))]
         } else {
-            let k = if self.dark { 0.80 } else { 1.0 };
-            [(0.0, white.alpha(k)), (0.16, white.alpha(k * 0.67)), (0.39, ice.alpha(k * 0.23)), (0.60, white.alpha(k * 0.12)), (0.82, ice.alpha(k * 0.40)), (1.0, white.alpha(k * 0.90))]
+            let k = if self.dark { 0.62 } else { 0.90 };
+            [(0.0, white.alpha(k)), (0.16, white.alpha(k * 0.44)), (0.40, frost.alpha(k * 0.16)), (0.62, white.alpha(k * 0.22)), (0.84, frost.alpha(k * 0.32)), (1.0, white.alpha(k * 0.62))]
         }
     }
 
@@ -189,8 +209,12 @@ impl Palette {
         let strength = strength.clamp(0.3, 0.95);
         let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) { rgb(0x101014) } else { Color::WHITE };
         if dark {
-            let base = rgb(0x121824).mix(Color::from_hsl(h, 0.32, 0.10), 0.25);
-            let deep = rgb(0x0c101b).mix(Color::from_hsl(h, 0.31, 0.07), 0.25);
+            // Smoked frosted glass: a milky cool-slate veil over the lifted backdrop, with just
+            // a hint of the wallpaper's hue. Low tint values still leave enough body to read as
+            // frosted rather than clear.
+            let frost = (0.60 + strength * 0.26).min(0.90);
+            let base = rgb(0x343c4e).mix(Color::from_hsl(h, 0.30, 0.62), 0.10);
+            let deep = rgb(0x222836).mix(Color::from_hsl(h, 0.28, 0.55), 0.08);
             Self {
                 dark,
                 text: rgb(0xf6f6f8),
@@ -204,17 +228,20 @@ impl Palette {
                 line: Color::WHITE.alpha(0.09),
                 accent,
                 on_accent,
-                tint: (base.alpha(strength), deep.alpha((strength + 0.03).min(0.97))),
-                solid: Color::from_hsl(h, 0.10, 0.09),
+                tint: (base.alpha(frost), deep.alpha((frost + 0.05).min(0.93))),
+                solid: Color::from_hsl(h, 0.14, 0.14),
                 rim: Color::WHITE.alpha(0.16),
                 good: rgb(0x4ade80),
                 warn: rgb(0xfbbf24),
                 bad: rgb(0xf87171),
             }
         } else {
-            // White glass needs more body than black, or a dark wallpaper makes it look dirty.
-            let strength = 1.0 - (1.0 - strength) * 0.62;
-            let base = Color::from_hsl(h, 0.30, 0.97);
+            // White frosted glass is a dense milky sheet; too little body over a dark wallpaper
+            // makes it look dirty.
+            let strength = 1.0 - (1.0 - strength) * 0.55;
+            let frost = (0.66 + strength * 0.26).min(0.94);
+            let base = Color::from_hsl(h, 0.16, 0.975);
+            let deep = Color::from_hsl(h, 0.22, 0.92);
             let mut accent = accent;
             while accent.contrast(Color::WHITE) < 4.5 {
                 accent = accent.mix(Color::BLACK, 0.06);
@@ -232,8 +259,8 @@ impl Palette {
                 line: Color::BLACK.alpha(0.08),
                 accent,
                 on_accent: Color::WHITE,
-                tint: (base.alpha(strength), base.mix(Color::from_hsl(h, 0.35, 0.9), 0.6).alpha((strength + 0.06).min(0.97))),
-                solid: Color::from_hsl(h, 0.16, 0.95),
+                tint: (base.alpha(frost), deep.alpha((frost + 0.05).min(0.96))),
+                solid: Color::from_hsl(h, 0.14, 0.95),
                 rim: Color::WHITE.alpha(0.7),
                 good: rgb(0x16a34a),
                 warn: rgb(0xb45309),
@@ -260,13 +287,26 @@ mod tests {
         }
     }
     #[test]
-    fn clear_glass_preserves_more_of_the_desktop() {
+    fn frosted_glass_lifts_desaturates_and_keeps_a_milky_body() {
         let p = Palette::new(true, rgb(0x86bdff), 0.30);
-        assert_eq!(p.tint.0.a, 0.30);
-        let mid = rgb(0x606060);
-        let new = p.glass_sample(mid).mix(p.tint.0, p.tint.0.a);
-        let previous = mid.mix(p.tint.0, 0.66);
-        assert!(new.r > 1.45 * previous.r);
+        let behind = rgb(0x3a4a7a);
+        let sample = p.glass_sample(behind);
+        let (_, s_in, l_in) = behind.hsl();
+        let (_, s_out, l_out) = sample.hsl();
+        assert!(s_out < s_in * 0.75, "frosted backdrop should be pastel: {s_out} vs {s_in}");
+        assert!(l_out > l_in + 0.08, "frosted backdrop should be lifted: {l_out} vs {l_in}");
+        assert!(p.tint.0.a >= 0.65 && p.tint.1.a >= 0.70, "smoked frost keeps a milky body");
+        let light = Palette::new(false, rgb(0x86bdff), 0.30);
+        assert!(light.tint.0.a >= 0.80 && light.tint.1.a >= 0.84);
+        // Both themes keep white/dark text readable on the glass body.
+        for dark in [true, false] {
+            let pal = Palette::new(dark, rgb(0x86bdff), 0.30);
+            let behind = rgb(0x60656e);
+            for (_, tint) in &pal.glass_body()[1..5] {
+                let surface = pal.glass_sample(behind).mix(*tint, tint.a);
+                assert!(pal.text.contrast(surface) >= 4.5, "{dark} {surface:?} contrast {}", pal.text.contrast(surface));
+            }
+        }
     }
 
     #[test]

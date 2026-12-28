@@ -22,11 +22,15 @@ pub struct Effect {
 
 impl Effect {
     pub fn gamma(source: IGraphicsEffectSource, amplitude: f32, exponent: f32) -> IGraphicsEffect {
+        Self::gamma_offset(source, amplitude, exponent, 0.0)
+    }
+    /// Gamma transfer with a lift: each colour channel becomes `amplitude * c^exponent + offset`.
+    pub fn gamma_offset(source: IGraphicsEffectSource, amplitude: f32, exponent: f32, offset: f32) -> IGraphicsEffect {
         use Value::{Bool, F32};
-        // Direct2D: amplitude, exponent, offset, disabled, for RGBA; then clamp.
+        // Direct2D: amplitude, exponent, offset, disabled, for RGB; then the unused alpha and clamp.
         let mut values = Vec::with_capacity(17);
         for _ in 0..3 {
-            values.extend([F32(amplitude), F32(exponent), F32(0.0), Bool(false)]);
+            values.extend([F32(amplitude), F32(exponent), F32(offset), Bool(false)]);
         }
         values.extend([F32(1.0), F32(1.0), F32(0.0), Bool(true), Bool(true)]);
         Effect { id: CLSID_D2D1GammaTransfer, values, source }.into()
