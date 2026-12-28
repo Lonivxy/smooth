@@ -1384,6 +1384,7 @@ impl App {
                             }
                         }
                         m.codes.retain(|c| c.message_id != msg.id);
+                        m.opened_blocks = msg.html.as_deref().map(smooth_core::mail::parse_html).unwrap_or_default();
                         m.opened = Some(*msg);
                         m.mode = MailMode::Read;
                         m.error = None;

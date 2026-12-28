@@ -156,8 +156,9 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
-        // Another screen size when the mode changes; messages inside one list repaint in place.
-        What::Mail => (format!("mail{:?}signed{}loaded{}", st.mail.mode, st.mail.signed_in, st.mail.loaded), String::new()),
+        // Gmail always has the same glass size, so Inbox, Message, Compose and sign-in crossfade
+        // inside the same panel (Change::Content) instead of replaying the whole panel transition.
+        What::Mail => ("mail".into(), format!("{:?}signed{}loaded{}", st.mail.mode, st.mail.signed_in, st.mail.loaded)),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }

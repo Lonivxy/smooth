@@ -431,32 +431,81 @@ impl Worker {
             return;
         }
         let q = filter.with_search(&query);
-        let list_url = format!("{}/messages?maxResults={}&q={}", m::API_BASE, m::LIST_MOST, m::url_encode(&q));
-        let list = match self.api("GET", &list_url, None) {
-            Ok(v) => v,
-            Err(e) => return fail(self, generation, e),
-        };
-        let list_ms = started.elapsed().as_millis();
-        let ids: Vec<String> = m::parse_list_ids(&list).into_iter().take(m::LIST_MOST).collect();
-
-        // New-mail notifications need the top of Inbox even while another tab or a search is shown.
         let watching_all = query.trim().is_empty() && filter == m::MailFilter::All;
-        let (inbox_ids, inbox_ms) = if watching_all {
-            (ids.clone(), 0u128)
+        // First batch: the list for the current tab/search, the Inbox unread count and, when
+        // another tab or a search is shown, the top of Inbox for new-mail notifications. When
+        // rows are already cached this is the whole refresh: one HTTPS round trip.
+        let mut paths: Vec<String> = vec![format!("/gmail/v1/users/me/messages?maxResults={}&q={}", m::LIST_MOST, m::url_encode(&q)), "/gmail/v1/users/me/labels/INBOX".to_string()];
+        let inbox_index = if watching_all {
+            None
         } else {
-            let t = Instant::now();
-            let inbox_url = format!("{}/messages?maxResults=10&q={}", m::API_BASE, m::url_encode("in:inbox"));
-            let got = match self.api("GET", &inbox_url, None) {
-                Ok(v) => m::parse_list_ids(&v),
-                Err(e) => {
-                    if self.vault.refresh_token.is_empty() {
-                        return fail(self, generation, e);
-                    }
-                    vec![]
-                }
-            };
-            (got, t.elapsed().as_millis())
+            let idx = paths.len();
+            paths.push(format!("/gmail/v1/users/me/messages?maxResults=10&q={}", m::url_encode("in:inbox")));
+            Some(idx)
         };
+        let discovery_started = Instant::now();
+        let mut ids: Option<Vec<String>> = None;
+        let mut unread: Option<u32> = None;
+        let mut inbox_ids: Option<Vec<String>> = None;
+        let boundary = format!("smooth_{}_{}", now(), generation);
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let body = m::batch_body(&boundary, &refs);
+        let ct = format!("multipart/mixed; boundary={boundary}");
+        let discovery_note: String;
+        match self.api_full("POST", m::BATCH_URL, Some(&ct), Some(&body)) {
+            Ok((answer, response_ct)) => {
+                let parts = m::parse_batch_response(&response_ct, &answer);
+                if let Some(p) = parts.first().filter(|p| p.status == 200) {
+                    ids = Some(m::parse_list_ids(&p.body).into_iter().take(m::LIST_MOST).collect());
+                }
+                if let Some(p) = parts.get(1).filter(|p| p.status == 200) {
+                    unread = m::parse_unread(&p.body);
+                }
+                if let Some(idx) = inbox_index {
+                    if let Some(p) = parts.get(idx).filter(|p| p.status == 200) {
+                        inbox_ids = Some(m::parse_list_ids(&p.body));
+                    }
+                }
+                discovery_note = format!("ok parts={} ct={}", parts.len(), response_ct.chars().take(30).collect::<String>());
+            }
+            Err(e) => {
+                discovery_note = format!("error({})", e.chars().take(60).collect::<String>());
+                if self.vault.refresh_token.is_empty() {
+                    return fail(self, generation, "Google sign-in expired. Sign in again.".into());
+                }
+            }
+        }
+        if ids.is_none() {
+            let url = format!("{}/messages?maxResults={}&q={}", m::API_BASE, m::LIST_MOST, m::url_encode(&q));
+            match self.api("GET", &url, None) {
+                Ok(v) => ids = Some(m::parse_list_ids(&v).into_iter().take(m::LIST_MOST).collect()),
+                Err(e) => return fail(self, generation, e),
+            }
+        }
+        if unread.is_none() {
+            let url = format!("{}/labels/INBOX", m::API_BASE);
+            if let Ok(v) = self.api("GET", &url, None) {
+                unread = m::parse_unread(&v);
+            }
+        }
+        let ids = ids.unwrap_or_default();
+        let inbox_ids = match inbox_ids {
+            Some(v) => v,
+            None if watching_all => ids.clone(),
+            None => {
+                let url = format!("{}/messages?maxResults=10&q={}", m::API_BASE, m::url_encode("in:inbox"));
+                match self.api("GET", &url, None) {
+                    Ok(v) => m::parse_list_ids(&v),
+                    Err(e) => {
+                        if self.vault.refresh_token.is_empty() {
+                            return fail(self, generation, e);
+                        }
+                        vec![]
+                    }
+                }
+            }
+        };
+        let list_ms = discovery_started.elapsed().as_millis();
         let was_ready = self.known_ready;
         let new_ids: Vec<String> = if was_ready { inbox_ids.iter().filter(|id| !self.known_inbox.contains(*id)).take(5).cloned().collect() } else { vec![] };
         if !inbox_ids.is_empty() || was_ready {
@@ -468,7 +517,6 @@ impl Worker {
             }
             self.known_ready = true;
         }
-
         if self.summary_memo.len() > 400 {
             self.summary_memo.clear();
         }
@@ -478,45 +526,35 @@ impl Worker {
                 missing.push(id.clone());
             }
         }
-        let mut unread: Option<u32> = None;
         let batch_started = Instant::now();
-        let mut batch_note = String::from("none");
-        // New rows (including a new mail that is not in the current tab), the Inbox unread count
-        // and notification rows travel together in one multipart batch request.
+        let mut batch_note = format!("discover[{discovery_note}]");
+        // Second batch only when some rows are new: their metadata together in one request.
         if !missing.is_empty() {
-            let boundary = format!("smooth_{}_{}", now(), generation);
-            let mut paths: Vec<String> = Vec::with_capacity(missing.len() + 1);
-            paths.push("/gmail/v1/users/me/labels/INBOX".to_string());
-            for id in &missing {
-                paths.push(format!("/gmail/v1/users/me/messages/{}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date", m::url_encode(id)));
-            }
+            let boundary = format!("smooth_{}_{}_rows", now(), generation);
+            let paths: Vec<String> =
+                missing.iter().map(|id| format!("/gmail/v1/users/me/messages/{}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date", m::url_encode(id))).collect();
             let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
             let body = m::batch_body(&boundary, &refs);
             let ct = format!("multipart/mixed; boundary={boundary}");
             match self.api_full("POST", m::BATCH_URL, Some(&ct), Some(&body)) {
                 Ok((answer, response_ct)) => {
-                    // The response boundary is the server's own, from the response Content-Type.
                     let parts = m::parse_batch_response(&response_ct, &answer);
-                    if let Some(first) = parts.first().filter(|p| p.status == 200) {
-                        unread = m::parse_unread(&first.body);
-                    }
                     let mut ok = 0usize;
                     for (i, id) in missing.iter().enumerate() {
-                        if let Some(part) = parts.get(i + 1).filter(|p| p.status == 200) {
+                        if let Some(part) = parts.get(i).filter(|p| p.status == 200) {
                             if let Some(s) = m::parse_summary(&part.body) {
                                 self.summary_memo.insert(id.clone(), s);
                                 ok += 1;
                             }
                         }
                     }
-                    batch_note = format!("ok parts={ok}/{} ct={} body={}", missing.len(), response_ct.chars().take(36).collect::<String>(), answer.len());
+                    batch_note = format!("{batch_note} rows={ok}/{}", missing.len());
                 }
                 Err(e) => {
-                    batch_note = format!("error({})", e.chars().take(60).collect::<String>());
+                    batch_note = format!("{batch_note} rows_error({})", e.chars().take(50).collect::<String>());
                     if self.vault.refresh_token.is_empty() {
                         return fail(self, generation, "Google sign-in expired. Sign in again.".into());
                     }
-                    // The batch did not work; direct requests below either recover or report why.
                 }
             }
         }
@@ -546,13 +584,6 @@ impl Worker {
                 }
             }
         }
-        if unread.is_none() {
-            direct_n += 1;
-            let url = format!("{}/labels/INBOX", m::API_BASE);
-            if let Ok(v) = self.api("GET", &url, None) {
-                unread = m::parse_unread(&v);
-            }
-        }
         let direct_ms = direct_started.elapsed().as_millis();
         let items: Vec<m::MailSummary> = ids.iter().filter_map(|id| self.summary_memo.get(id).cloned()).collect();
         if let (Some(e), true) = (direct_error, items.is_empty()) {
@@ -574,7 +605,7 @@ impl Worker {
         let codes_started = Instant::now();
         let codes = if lost { vec![] } else { self.codes_for(&scan, unread) };
         diag(&format!(
-            "inbox gen={generation} filter={filter:?} search_len={} list_ms={list_ms} ids={} inbox_ms={inbox_ms} new_ids={} batch={batch_note} batch_ms={batch_ms} direct_n={direct_n} direct_ms={direct_ms} new_mail={} items={} codes={} codes_ms={} total_ms={}",
+            "inbox gen={generation} filter={filter:?} search_len={} list_ms={list_ms} ids={} inbox_ms=0 new_ids={} batch={batch_note} batch_ms={batch_ms} direct_n={direct_n} direct_ms={direct_ms} new_mail={} items={} codes={} codes_ms={} total_ms={}",
             query.chars().count(),
             ids.len(),
             new_ids.len(),
@@ -663,14 +694,15 @@ impl Worker {
             self.event(MailEvent::Message { generation, message: None, error: Some("Google sent a message Smooth could not read.".into()) });
             return;
         };
-        // Reading it marks it read; a failure here must not stop it from being shown.
+        // Show the message as soon as its body has arrived; marking it read in Gmail is sent after
+        // the interface already has it, saving a whole network round trip before the reader opens.
+        self.event(MailEvent::Message { generation, message: Some(Box::new(msg)), error: None });
         let modify = format!("{}/messages/{}/modify", m::API_BASE, m::url_encode(id));
         if self.api("POST", &modify, Some(r#"{"removeLabelIds":["UNREAD"]}"#)).is_ok() {
             if let Some(row) = self.summary_memo.get_mut(id) {
                 row.unread = false;
             }
         }
-        self.event(MailEvent::Message { generation, message: Some(Box::new(msg)), error: None });
     }
 
     fn send(&mut self, a: SendArgs) {

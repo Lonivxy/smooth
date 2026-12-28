@@ -171,71 +171,77 @@ impl Motion {
             Duration::from_secs_f32(ms / 1000.0 / self.k())
         }
     }
-    /// The pill growing into a panel, an island opening.
+    // The tokens below follow Fluent's quick, natural durations (about 167 ms for direct
+    // entrance/exit, 250 ms for ordinary motion) on independent composition animations, and
+    // Apple's Liquid Glass guidance that interactive surfaces respond immediately, settle without
+    // a second bounce, and morph in place instead of being recreated.
+
+    /// The pill growing into a panel, an island opening: fast out, slow in, under a tenth of a
+    /// percent overshoot.
     pub fn panel(&self) -> Option<Spring> {
-        self.spring(20.0, 0.87)
+        self.spring(23.0, 0.89)
     }
     /// Shrinking back never overshoots: a bounce on the way out reads as a glitch.
     pub fn retreat(&self) -> Option<Spring> {
-        self.spring(26.0, 1.0)
+        self.spring(30.0, 1.0)
     }
     /// Selection rings, dragged things finding their place, icon magnification.
     pub fn follow(&self) -> Option<Spring> {
-        self.spring(29.0, 0.91)
+        self.spring(34.0, 0.92)
     }
     pub fn content_in(&self) -> Duration {
-        self.time(150.0)
+        self.time(130.0)
     }
     pub fn content_out(&self) -> Duration {
-        self.time(80.0)
+        self.time(70.0)
     }
     pub fn popover(&self) -> Duration {
-        self.time(200.0)
+        self.time(170.0)
     }
     /// Coming over the edge of the screen. `near` is 1 at the pointer and falls to 0 far from it:
     /// what is close swings the most, so the bar looks fullest where the pointer is.
     pub fn emerge(&self, near: f32) -> Option<Spring> {
-        self.spring(24.0 + 4.0 * near, 0.89 - 0.13 * near)
+        self.spring(26.0 + 4.0 * near, 0.90 - 0.14 * near)
     }
     /// Going back over it.
     pub fn sink(&self) -> Option<Spring> {
-        self.spring(24.0, 1.0)
+        self.spring(27.0, 1.0)
     }
     /// When the wave that starts at the pointer gets `far` away from it.
     pub fn wave(&self, far: f32) -> Duration {
-        self.time((far / 12.0).clamp(0.0, 70.0))
+        self.time((far / 14.0).clamp(0.0, 65.0))
     }
     /// Something small that was let go, or has just appeared.
     pub fn bounce(&self) -> Option<Spring> {
-        self.spring(28.0, 0.69)
+        self.spring(31.0, 0.73)
     }
     /// What hangs on the pointer swings back.
     pub fn swing(&self) -> Option<Spring> {
-        self.spring(13.0, 0.5)
+        self.spring(15.0, 0.58)
     }
     /// One hop of an icon, from the ground to the ground.
     pub fn hop(&self) -> Duration {
         if self.style == Style::Calm {
             Duration::ZERO
         } else {
-            self.time(520.0)
+            self.time(420.0)
         }
     }
     /// Light spreading from a click.
     pub fn bloom(&self) -> Duration {
-        self.time(420.0)
+        self.time(320.0)
     }
     /// A picture on its way across the screen; not at all for those who like it calm.
     pub fn flight(&self) -> Duration {
         if self.style == Style::Calm {
             Duration::ZERO
         } else {
-            self.time(560.0)
+            self.time(460.0)
         }
     }
     /// Hover and press feedback drawn by the app itself.
     pub fn feedback(&self) -> Option<Spring> {
-        self.spring(32.0, 1.0)
+        self.spring(34.0, 1.0)
     }
 }
 
@@ -300,6 +306,20 @@ mod tests {
         assert!(m.retreat().unwrap().sample(1.0, 0.0, 0.0, 0.26).0 < 0.01);
         assert!(m.follow().unwrap().sample(0.0, 0.0, 1.0, 0.12).0 > 0.89);
         assert!(m.emerge(1.0).unwrap().overshoot() < 0.03);
+    }
+
+    #[test]
+    fn motion_tokens_keep_fluent_and_liquid_glass_budgets() {
+        let m = Motion::default();
+        assert!(m.content_in() <= Duration::from_millis(167));
+        assert!(m.content_out() <= Duration::from_millis(83));
+        assert!((Duration::from_millis(150)..=Duration::from_millis(250)).contains(&m.popover()));
+        assert!(m.panel().unwrap().settle(0.005) < 0.35);
+        assert!(m.retreat().unwrap().settle(0.005) < 0.30);
+        assert!(m.follow().unwrap().settle(0.005) < 0.28);
+        assert!(m.flight() <= Duration::from_millis(500));
+        assert!(m.hop() <= Duration::from_millis(500));
+        assert!(m.bloom() <= Duration::from_millis(350));
     }
 
     #[test]

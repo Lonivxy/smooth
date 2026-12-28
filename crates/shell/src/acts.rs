@@ -232,6 +232,7 @@ impl App {
                     let m = &mut self.st.mail;
                     m.mode = MailMode::Read;
                     m.opened = None;
+                    m.opened_blocks.clear();
                     m.loading_msg = true;
                     m.error = None;
                     m.notice = None;
@@ -463,6 +464,7 @@ impl App {
                 let m = &mut self.st.mail;
                 m.mode = MailMode::Read;
                 m.opened = None;
+                m.opened_blocks.clear();
                 m.loading_msg = true;
                 m.error = None;
                 m.notice = None;
@@ -480,6 +482,7 @@ impl App {
                 m.message_generation = m.message_generation.wrapping_add(1);
                 m.mode = MailMode::List;
                 m.opened = None;
+                m.opened_blocks.clear();
                 if m.signed_in {
                     self.st.drafts.entry(Field::MailSearch).or_default();
                     self.set_field(Some(Field::MailSearch));
@@ -490,6 +493,7 @@ impl App {
                 let m = &mut self.st.mail;
                 m.mode = MailMode::Compose;
                 m.opened = None;
+                m.opened_blocks.clear();
                 m.loading_msg = false;
                 m.sending = false;
                 m.message_generation = m.message_generation.wrapping_add(1);

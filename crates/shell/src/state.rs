@@ -7,7 +7,7 @@ use smooth_core::date::{minutes, Date};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::ics::Event;
-use smooth_core::mail::{MailCode, MailFilter, MailMessage, MailNotice, MailSummary};
+use smooth_core::mail::{HtmlBlock, MailCode, MailFilter, MailMessage, MailNotice, MailSummary};
 use smooth_core::release::{Release, Version};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
@@ -155,6 +155,8 @@ pub struct MailState {
     pub copied: Option<String>,
     pub mode: MailMode,
     pub opened: Option<MailMessage>,
+    /// Parsed HTML blocks of the open message, kept between paints so scrolling does not reparse.
+    pub opened_blocks: Vec<HtmlBlock>,
     pub loading_list: bool,
     pub loading_msg: bool,
     pub sending: bool,
@@ -189,6 +191,7 @@ impl MailState {
         self.codes_ready = false;
         self.copied = None;
         self.opened = None;
+        self.opened_blocks.clear();
         self.mode = MailMode::List;
         self.loading_list = false;
         self.loading_msg = false;

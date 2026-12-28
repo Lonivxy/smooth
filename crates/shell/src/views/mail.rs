@@ -338,9 +338,9 @@ fn read_frame(ui: &mut Ui, mut a: Rect) {
     let sh = ui.p.shared();
     let text_w = (a.w - 12.0).max(100.0);
     let subject_h = sh.measure(&msg.subject, 18.5, 600, Some(text_w)).1;
-    let blocks = msg.html.as_deref().map(core_mail::parse_html).unwrap_or_default();
+    let blocks = &st.mail.opened_blocks;
     let rich = blocks.iter().any(|b| !b.spans.is_empty() || matches!(b.kind, core_mail::HtmlKind::Rule));
-    let body_h = if rich { super::mail_rich::height(ui, &blocks, text_w) } else { sh.measure(&msg.body, BODY_SIZE, 400, Some(text_w)).1 };
+    let body_h = if rich { super::mail_rich::height(ui, blocks, text_w) } else { sh.measure(&msg.body, BODY_SIZE, 400, Some(text_w)).1 };
     ui.out.body = Some((a, subject_h + 66.0 + body_h + 20.0));
 }
 
@@ -370,10 +370,10 @@ fn read_body(ui: &mut Ui) {
     ui.text(&date_line, rect(q.x, q.y, q.w, 17.0), 12.0, 400, c.faint);
     q.cut_top(24.0);
     let b = rect(q.x, q.y + 4.0, q.w, 100_000.0);
-    let blocks = msg.html.as_deref().map(core_mail::parse_html).unwrap_or_default();
+    let blocks = &st.mail.opened_blocks;
     let rich = blocks.iter().any(|x| !x.spans.is_empty() || matches!(x.kind, core_mail::HtmlKind::Rule));
     if rich {
-        super::mail_rich::draw(ui, &blocks, b);
+        super::mail_rich::draw(ui, blocks, b);
     } else {
         wrapped(ui, &msg.body, b, BODY_SIZE, 400, c.text);
     }

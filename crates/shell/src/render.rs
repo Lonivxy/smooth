@@ -354,6 +354,7 @@ fn demo_mail(st: &mut State, name: &str) {
                 },
                 message_id: "<demo-1@example.com>".into(),
             });
+            m.opened_blocks = m.opened.as_ref().and_then(|x| x.html.as_deref()).map(smooth_core::mail::parse_html).unwrap_or_default();
             if code_mail {
                 m.codes = vec![MailCode { message_id: "demo-1".into(), from: "Grace Hopper".into(), subject: "Your verification code".into(), code: "482913".into(), date: os::util::now() - 1800 }];
             }
