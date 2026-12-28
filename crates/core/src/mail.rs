@@ -43,6 +43,58 @@ pub struct MailMessage {
     pub message_id: String,
 }
 
+/// How the inbox list is narrowed. Mirrors Gmail's own tabs and marks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MailFilter {
+    #[default]
+    All,
+    Primary,
+    Important,
+    Social,
+    Promotions,
+    Updates,
+    Forums,
+    Unread,
+}
+impl MailFilter {
+    pub const ALL: [MailFilter; 8] =
+        [MailFilter::All, MailFilter::Primary, MailFilter::Important, MailFilter::Social, MailFilter::Promotions, MailFilter::Updates, MailFilter::Forums, MailFilter::Unread];
+    pub fn label(self) -> &'static str {
+        match self {
+            MailFilter::All => "All",
+            MailFilter::Primary => "Primary",
+            MailFilter::Important => "Important",
+            MailFilter::Social => "Social",
+            MailFilter::Promotions => "Promotions",
+            MailFilter::Updates => "Updates",
+            MailFilter::Forums => "Forums",
+            MailFilter::Unread => "Unread",
+        }
+    }
+    /// The Gmail search fragment for this view.
+    pub fn query(self) -> &'static str {
+        match self {
+            MailFilter::All => "in:inbox",
+            MailFilter::Primary => "in:inbox category:primary",
+            MailFilter::Important => "in:inbox is:important",
+            MailFilter::Social => "in:inbox category:social",
+            MailFilter::Promotions => "in:inbox category:promotions",
+            MailFilter::Updates => "in:inbox category:updates",
+            MailFilter::Forums => "in:inbox category:forums",
+            MailFilter::Unread => "in:inbox is:unread",
+        }
+    }
+    /// Search text combined with the view, so a search stays inside the chosen category.
+    pub fn with_search(self, search: &str) -> String {
+        let q = search.trim();
+        if q.is_empty() {
+            self.query().to_string()
+        } else {
+            format!("{} {}", self.query(), q)
+        }
+    }
+}
+
 /// A verification code found in an unread message.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MailCode {
@@ -420,12 +472,17 @@ pub fn parse_summary(json: &str) -> Option<MailSummary> {
     Some(parse_summary_json(&v))
 }
 
+/// Ids and the next-page token from `GET /users/me/messages`.
+pub fn parse_list_page(json: &str) -> (Vec<String>, Option<String>) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return (vec![], None) };
+    let ids = v.get("messages").and_then(|m| m.as_array()).map_or_else(Vec::new, |a| a.iter().filter_map(|m| m.get("id")?.as_str().map(str::to_string)).collect());
+    let next = v.get("nextPageToken").and_then(|t| t.as_str()).filter(|t| !t.is_empty()).map(str::to_string);
+    (ids, next)
+}
+
 /// Ids from `GET /users/me/messages`.
 pub fn parse_list_ids(json: &str) -> Vec<String> {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .and_then(|v| v.get("messages").and_then(|m| m.as_array()).cloned())
-        .map_or_else(Vec::new, |a| a.iter().filter_map(|m| m.get("id")?.as_str().map(str::to_string)).collect())
+    parse_list_page(json).0
 }
 
 /// Unread count of a label response.
@@ -1011,8 +1068,13 @@ mod tests {
 
     #[test]
     fn gmail_json_is_read() {
-        let list = r#"{"messages":[{"id":"m1","threadId":"t1"},{"id":"m2"}]}"#;
+        let list = r#"{"messages":[{"id":"m1","threadId":"t1"},{"id":"m2"}],"nextPageToken":"page2"}"#;
         assert_eq!(parse_list_ids(list), vec!["m1", "m2"]);
+        assert_eq!(parse_list_page(list).1.as_deref(), Some("page2"));
+        assert_eq!(parse_list_page(r#"{"messages":[]}"#).1, None);
+        assert_eq!(MailFilter::Important.with_search(" invoice "), "in:inbox is:important invoice");
+        assert_eq!(MailFilter::Promotions.with_search(""), "in:inbox category:promotions");
+        assert_eq!(MailFilter::ALL.len(), 8);
         assert_eq!(parse_unread(r#"{"messagesUnread":7}"#), Some(7));
         assert_eq!(parse_profile_email(r#"{"emailAddress":"me@example.com"}"#), Some("me@example.com".into()));
         let meta = r#"{"id":"m1","threadId":"t1","labelIds":["INBOX","UNREAD"],"snippet":"A peek","internalDate":"1767225600123","payload":{"headers":[{"name":"From","value":"=?UTF-8?B?5byg5LiJ?= <z@example.com>"},{"name":"Subject","value":"=?UTF-8?B?5L2g5aW9?="}]}}"#;

@@ -1189,15 +1189,15 @@ impl App {
         }
     }
 
-    fn mail_inbox(&mut self, loading: bool) {
+    pub fn mail_inbox(&mut self, loading: bool) {
         let m = &mut self.st.mail;
         m.generation = m.generation.wrapping_add(1);
         if loading {
             m.loading_list = true;
             m.error = None;
         }
-        let (generation, query) = (m.generation, m.query.clone());
-        self.to.mail.send(crate::mail::Cmd::Inbox { generation, query });
+        let (generation, query, filter) = (m.generation, m.query.clone(), m.filter);
+        self.to.mail.send(crate::mail::Cmd::Inbox { generation, query, filter });
     }
 
     fn mail_event(&mut self, e: crate::mail::MailEvent) {
@@ -1263,6 +1263,9 @@ impl App {
                 m.codes.clear();
                 m.codes_ready = false;
                 m.copied = None;
+                m.filter = smooth_core::mail::MailFilter::All;
+                m.query.clear();
+                m.marking_read = false;
                 self.st.drafts.insert(Field::MailClientSecret, TextBox::default());
                 focus_after = Some(Field::MailSearch);
                 after_status = Some(true);
@@ -1323,6 +1326,7 @@ impl App {
                                 m.unread = m.unread.saturating_sub(1);
                             }
                         }
+                        m.codes.retain(|c| c.message_id != msg.id);
                         m.opened = Some(*msg);
                         m.mode = MailMode::Read;
                         m.error = None;
@@ -1347,6 +1351,23 @@ impl App {
                     }
                     self.set_field(None);
                     focus_after = Some(Field::MailSearch);
+                    after_status = Some(true);
+                }
+            }
+            MailEvent::MarkedRead { error } => {
+                let m = &mut self.st.mail;
+                m.marking_read = false;
+                if let Some(err) = error {
+                    m.failure(err);
+                } else {
+                    for item in &mut m.items {
+                        item.unread = false;
+                    }
+                    m.unread = 0;
+                    m.codes.clear();
+                    m.copied = None;
+                    m.error = None;
+                    m.notice = Some("All mail marked as read".into());
                     after_status = Some(true);
                 }
             }

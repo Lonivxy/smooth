@@ -7,7 +7,7 @@ use smooth_core::date::{minutes, Date};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::ics::Event;
-use smooth_core::mail::{MailCode, MailMessage, MailSummary};
+use smooth_core::mail::{MailCode, MailFilter, MailMessage, MailSummary};
 use smooth_core::release::{Release, Version};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
@@ -166,6 +166,10 @@ pub struct MailState {
     /// The message request whose answer is still wanted.
     pub message_generation: u64,
     pub query: String,
+    /// The Gmail category or mark shown in the list.
+    pub filter: MailFilter,
+    /// Mark all as read is on its way to Gmail.
+    pub marking_read: bool,
     pub thread_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
@@ -189,6 +193,9 @@ impl MailState {
         self.loading_list = false;
         self.loading_msg = false;
         self.sending = false;
+        self.marking_read = false;
+        self.filter = MailFilter::All;
+        self.query.clear();
         self.auth_waiting = false;
         self.generation += 1;
         self.message_generation += 1;
@@ -325,6 +332,10 @@ pub enum Act {
     MailForget,
     /// Copy a verification code found in a message, without leaving what is open.
     MailCopy(String),
+    /// Narrow the list to one Gmail category or mark.
+    MailFilter(MailFilter),
+    /// Mark every unread message in Inbox as read.
+    MailMarkAllRead,
 }
 
 #[derive(Clone, Debug, PartialEq)]

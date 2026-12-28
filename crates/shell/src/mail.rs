@@ -81,13 +81,15 @@ pub enum MailEvent {
     Inbox { generation: u64, items: Vec<m::MailSummary>, unread: u32, codes: Vec<m::MailCode>, error: Option<String> },
     Message { generation: u64, message: Option<Box<m::MailMessage>>, error: Option<String> },
     Sent { error: Option<String> },
+    MarkedRead { error: Option<String> },
     LoggedOut,
 }
 
 pub enum Cmd {
     Check,
     SignIn { client_id: String, client_secret: String },
-    Inbox { generation: u64, query: String },
+    Inbox { generation: u64, query: String, filter: m::MailFilter },
+    MarkAllRead,
     Open { id: String, generation: u64 },
     Send { to: String, subject: String, body: String, thread_id: Option<String>, in_reply_to: Option<String>, references: Option<String> },
     Logout,
@@ -153,7 +155,8 @@ impl Worker {
             match cmd {
                 Cmd::Check => self.status(),
                 Cmd::SignIn { client_id, client_secret } => self.sign_in(client_id, client_secret),
-                Cmd::Inbox { generation, query } => self.inbox(generation, query),
+                Cmd::Inbox { generation, query, filter } => self.inbox(generation, query, filter),
+                Cmd::MarkAllRead => self.mark_all_read(),
                 Cmd::Open { id, generation } => self.open(&id, generation),
                 Cmd::Send { to, subject, body, thread_id, in_reply_to, references } => self.send(crate::mail::SendArgs { to, subject, body, thread_id, in_reply_to, references }),
                 Cmd::Logout => {
@@ -294,7 +297,55 @@ impl Worker {
         Err("Google sign-in expired. Sign in again.".into())
     }
 
-    fn inbox(&mut self, generation: u64, query: String) {
+    /// Marks every unread conversation in Inbox as read. Gathers the unread ids page by page and
+    /// sends them to Gmail's batchModify, 1000 at a time.
+    fn mark_all_read(&mut self) {
+        if !self.signed_in() {
+            self.event(MailEvent::MarkedRead { error: Some("Sign in to Gmail first.".into()) });
+            return;
+        }
+        let mut ids: Vec<String> = vec![];
+        let mut page: Option<String> = None;
+        for _ in 0..10 {
+            let mut url = format!("{}/messages?maxResults=500&q={}", m::API_BASE, m::url_encode("in:inbox is:unread"));
+            if let Some(token) = &page {
+                url.push_str("&pageToken=");
+                url.push_str(&m::url_encode(token));
+            }
+            match self.api("GET", &url, None) {
+                Ok(json) => {
+                    let (mut found, next) = m::parse_list_page(&json);
+                    ids.append(&mut found);
+                    page = next;
+                    if page.is_none() || ids.len() >= 2000 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if self.vault.refresh_token.is_empty() {
+                        self.status();
+                    }
+                    self.event(MailEvent::MarkedRead { error: Some(e) });
+                    return;
+                }
+            }
+        }
+        let url = format!("{}/messages/batchModify", m::API_BASE);
+        for chunk in ids.chunks(1000) {
+            let body = serde_json::json!({ "ids": chunk, "removeLabelIds": ["UNREAD"] }).to_string();
+            if let Err(e) = self.api("POST", &url, Some(&body)) {
+                if self.vault.refresh_token.is_empty() {
+                    self.status();
+                }
+                self.event(MailEvent::MarkedRead { error: Some(e) });
+                return;
+            }
+        }
+        self.code_memo.clear();
+        self.event(MailEvent::MarkedRead { error: None });
+    }
+
+    fn inbox(&mut self, generation: u64, query: String, filter: m::MailFilter) {
         let fail = |w: &mut Worker, generation: u64, error: String| {
             let lost = w.vault.refresh_token.is_empty();
             if lost {
@@ -306,7 +357,7 @@ impl Worker {
             fail(self, generation, "Sign in to Gmail first.".into());
             return;
         }
-        let q = if query.trim().is_empty() { "in:inbox".to_string() } else { query.trim().to_string() };
+        let q = filter.with_search(&query);
         let list_url = format!("{}/messages?maxResults={}&q={}", m::API_BASE, m::LIST_MOST, m::url_encode(&q));
         let list = match self.api("GET", &list_url, None) {
             Ok(v) => v,

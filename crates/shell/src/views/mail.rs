@@ -223,9 +223,13 @@ fn list_frame(ui: &mut Ui, mut a: Rect) {
     ui.text("Gmail", head.cut_left(52.0), 16.0, 600, c.text);
     let compose = head.cut_right(110.0);
     head.cut_right(6.0);
-    let logout = head.cut_right(32.0).center(32.0, 32.0);
+    let logout = head.cut_right(30.0).center(30.0, 30.0);
     ui.icon_button(logout, g::SIGN_OUT, "Sign out of Gmail", Act::MailLogout);
-    head.cut_right(2.0);
+    head.cut_right(1.0);
+    let mark_read = head.cut_right(32.0).center(32.0, 32.0);
+    let mark_label = if m.marking_read { "Marking all as read" } else { "Mark all as read" };
+    ui.icon_button(mark_read, g::CHECK, mark_label, Act::MailMarkAllRead);
+    head.cut_right(1.0);
     let refresh = head.cut_right(32.0).center(32.0, 32.0);
     ui.icon_button(refresh, g::REFRESH, "Refresh inbox", Act::MailRefresh);
     head.cut_right(8.0);
@@ -238,6 +242,9 @@ fn list_frame(ui: &mut Ui, mut a: Rect) {
         let copied = m.copied.as_deref() == Some(item.code.as_str());
         code_banner(ui, banner, item, copied, m.codes.len().saturating_sub(1));
     }
+    let segments: Vec<(String, bool, Act)> = core_mail::MailFilter::ALL.iter().map(|f| (f.label().to_string(), m.filter == *f, Act::MailFilter(*f))).collect();
+    ui.segments(a.cut_top(34.0), &segments);
+    a.cut_top(8.0);
     let mut search = a.cut_top(38.0);
     a.cut_top(10.0);
     let go = search.cut_right(40.0);
@@ -252,8 +259,10 @@ fn list_frame(ui: &mut Ui, mut a: Rect) {
             ui.empty(a, g::MAIL, "Loading mail…", "Talking to Gmail");
         } else if !m.query.trim().is_empty() {
             ui.empty(a, g::SEARCH, "No matches", &format!("Nothing found for “{}”", shorten(sh, m.query.trim(), a.w - 80.0, 12.0, 400)));
-        } else {
+        } else if m.filter == core_mail::MailFilter::All {
             ui.empty(a, g::MAIL, "No messages", "Your inbox is empty");
+        } else {
+            ui.empty(a, g::MAIL, "No messages", &format!("Nothing in {}", m.filter.label()));
         }
         return;
     }
@@ -291,15 +300,30 @@ fn list_body(ui: &mut Ui) {
 fn read_frame(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let m = &st.mail;
+    let code = m.opened.as_ref().and_then(|msg| m.codes.iter().find(|x| x.message_id == msg.id).map(|x| x.code.clone()).or_else(|| core_mail::extract_code(&msg.subject, &msg.body)));
     let mut head = a.cut_top(36.0);
     a.cut_top(4.0);
-    let reply = head.cut_right(98.0);
+    let reply = head.cut_right(96.0);
     head.cut_right(6.0);
+    if let Some(code) = &code {
+        let copy = head.cut_right(124.0);
+        head.cut_right(6.0);
+        let copied = m.copied.as_deref() == Some(code.as_str());
+        if copied {
+            ui.button(copy, Some(g::CHECK), "Copied", Kind::Primary, Act::MailCopy(code.clone()));
+        } else {
+            ui.button(copy, Some(g::COPY), "Copy code", Kind::Primary, Act::MailCopy(code.clone()));
+        }
+    }
     let back = head.cut_right(32.0).center(32.0, 32.0);
     ui.icon_button(back, g::BACK, "Back to inbox", Act::MailBack);
     head.cut_right(8.0);
     ui.text("Message", head, 15.0, 600, c.text);
-    ui.button(reply, Some(g::REPLY), "Reply", Kind::Primary, Act::MailReply);
+    if code.is_some() {
+        ui.button(reply, Some(g::REPLY), "Reply", Kind::Normal, Act::MailReply);
+    } else {
+        ui.button(reply, Some(g::REPLY), "Reply", Kind::Primary, Act::MailReply);
+    }
     let foot = a.cut_bottom(24.0);
     a.cut_bottom(4.0);
     footer(ui, foot);

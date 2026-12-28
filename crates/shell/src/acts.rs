@@ -515,13 +515,32 @@ impl App {
             }
             Act::MailRefresh => {
                 if self.st.mail.signed_in {
-                    self.st.mail.loading_list = true;
                     self.st.mail.error = None;
                     self.st.mail.notice = None;
-                    let generation = self.st.mail.generation.wrapping_add(1);
-                    self.st.mail.generation = generation;
-                    let query = self.st.mail.query.clone();
-                    self.to.mail.send(crate::mail::Cmd::Inbox { generation, query });
+                    self.mail_inbox(true);
+                }
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
+            Act::MailFilter(filter) => {
+                if self.st.mail.signed_in {
+                    self.st.mail.filter = filter;
+                    self.st.mail.error = None;
+                    self.st.mail.notice = None;
+                    self.st.mail.copied = None;
+                    self.mail_inbox(true);
+                    if self.panel() == Some(&What::Mail) && self.st.mail.mode == MailMode::List {
+                        self.st.drafts.entry(Field::MailSearch).or_default();
+                        self.set_field(Some(Field::MailSearch));
+                    }
+                }
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
+            Act::MailMarkAllRead => {
+                if self.st.mail.signed_in && !self.st.mail.marking_read {
+                    self.st.mail.marking_read = true;
+                    self.st.mail.error = None;
+                    self.st.mail.notice = None;
+                    self.to.mail.send(crate::mail::Cmd::MarkAllRead);
                 }
                 self.dirty |= topic::VIEW | topic::MAIL;
             }
@@ -562,6 +581,10 @@ impl App {
                     m.copied = Some(code.clone());
                     m.error = None;
                     m.notice = Some(format!("Code {code} copied"));
+                    if self.panel() == Some(&What::Mail) && self.st.mail.mode == MailMode::List {
+                        self.st.drafts.entry(Field::MailSearch).or_default();
+                        self.set_field(Some(Field::MailSearch));
+                    }
                 }
                 self.dirty |= topic::VIEW | topic::MAIL;
             }

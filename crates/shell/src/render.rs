@@ -215,7 +215,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "menu-language" => What::Menu(Menu::Language),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
         "tip" => What::Tip("Visual Studio Code".into()),
-        "mail" | "mail-read" | "mail-compose" | "mail-setup" | "mail-waiting" | "mail-saved" => {
+        "mail" | "mail-read" | "mail-code-read" | "mail-compose" | "mail-filter" | "mail-setup" | "mail-waiting" | "mail-saved" => {
             demo_mail(st, name);
             What::Mail
         }
@@ -318,21 +318,29 @@ fn demo_mail(st: &mut State, name: &str) {
             m.codes = vec![MailCode { message_id: "demo-1".into(), from: "Grace Hopper".into(), subject: "Your verification code".into(), code: "482913".into(), date: os::util::now() - 1800 }];
             st.field = Some(Field::MailSearch);
         }
-        "mail-read" => {
+        "mail-read" | "mail-code-read" => {
             m.mode = MailMode::Read;
             m.unread = 1;
             m.items[0].unread = false;
+            let code_mail = name == "mail-code-read";
             m.opened = Some(MailMessage {
                 id: "demo-1".into(),
                 thread_id: "t1".into(),
                 from: "Grace Hopper".into(),
                 from_email: "grace@example.com".into(),
                 to: "Ada Nowak <ada@example.com>".into(),
-                subject: "Notes from the compiler meeting".into(),
+                subject: if code_mail { "Your verification code".into() } else { "Notes from the compiler meeting".into() },
                 date: os::util::now() - 1800,
-                body: "Hi Ada,\n\nThe new diagnostics are much easier to read. I put the timing table and the two open questions in the shared folder for everyone to look at before Friday.\n\nThe first question is whether the error should point at the whole line or only the part that went wrong. The second is how much detail belongs in the summary. My own feeling is that a short, calm sentence is better than a long list of guesses.\n\nThanks again for trying the early build.\n\nGrace".into(),
+                body: if code_mail {
+                    "Your verification code is 482913.\n\nEnter it in the sign-in window. It expires in 10 minutes. If you did not try to sign in, you can ignore this message.".into()
+                } else {
+                    "Hi Ada,\n\nThe new diagnostics are much easier to read. I put the timing table and the two open questions in the shared folder for everyone to look at before Friday.\n\nThe first question is whether the error should point at the whole line or only the part that went wrong. The second is how much detail belongs in the summary. My own feeling is that a short, calm sentence is better than a long list of guesses.\n\nThanks again for trying the early build.\n\nGrace".into()
+                },
                 message_id: "<demo-1@example.com>".into(),
             });
+            if code_mail {
+                m.codes = vec![MailCode { message_id: "demo-1".into(), from: "Grace Hopper".into(), subject: "Your verification code".into(), code: "482913".into(), date: os::util::now() - 1800 }];
+            }
         }
         "mail-compose" => {
             m.mode = MailMode::Compose;
@@ -348,6 +356,11 @@ fn demo_mail(st: &mut State, name: &str) {
         }
         "mail-waiting" => {
             m.auth_waiting = true;
+        }
+        "mail-filter" => {
+            m.filter = smooth_core::mail::MailFilter::Important;
+            m.items.truncate(3);
+            st.field = Some(Field::MailSearch);
         }
         _ => {}
     }
