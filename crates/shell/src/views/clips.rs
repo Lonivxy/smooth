@@ -85,7 +85,7 @@ pub fn draw(ui: &mut Ui) {
     }
 }
 
-fn sort_name(s: Sort) -> &'static str {
+pub(super) fn sort_name(s: Sort) -> &'static str {
     match s {
         Sort::All => "All",
         Sort::Emails => "Emails",

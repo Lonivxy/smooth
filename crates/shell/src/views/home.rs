@@ -5,7 +5,7 @@ use crate::ui::*;
 use smooth_compose::Align;
 use smooth_core::date::{clock, countdown, minutes};
 use smooth_core::i18n::{capital, long_date, tr, weekday_short};
-use smooth_core::stash::StashKind;
+use smooth_core::stash::{Sort, StashKind};
 use smooth_core::{rect, Rect};
 
 const W: f32 = 456.0;
@@ -14,13 +14,27 @@ const LIST: f32 = 186.0;
 /// Notifications get a category row and a fixed clear bar, so two full rows fit without a
 /// half-clipped third one showing.
 const NOTES_LIST: f32 = 202.0;
+/// Stash has nine categories; on this narrower panel they sit in two rows above the same
+/// scrolling list.
+const STASH_CAT_ROW: f32 = 32.0;
+const STASH_CAT_GAP: f32 = 6.0;
+const STASH_CATEGORIES: f32 = STASH_CAT_ROW * 2.0 + STASH_CAT_GAP + 8.0;
 
 fn list_height(st: &State) -> f32 {
-    if tab(st) == Some(Tab::Notes) {
-        NOTES_LIST
-    } else {
-        LIST
+    match tab(st) {
+        Some(Tab::Notes) => NOTES_LIST,
+        Some(Tab::Stash) => LIST + STASH_CATEGORIES,
+        _ => LIST,
     }
+}
+
+fn stash_categories(ui: &mut Ui, list: &mut Rect) {
+    let st = ui.st;
+    let items = |sorts: &[Sort]| -> Vec<(String, bool, Act)> { sorts.iter().map(|s| (super::clips::sort_name(*s).to_string(), st.sort == *s, Act::Sort(*s))).collect() };
+    ui.segments(list.cut_top(STASH_CAT_ROW), &items(&Sort::ALL[..5]));
+    list.cut_top(STASH_CAT_GAP);
+    ui.segments(list.cut_top(STASH_CAT_ROW), &items(&Sort::ALL[5..]));
+    list.cut_top(8.0);
 }
 
 fn tabs(st: &State) -> Vec<Tab> {
@@ -113,6 +127,9 @@ pub fn draw(ui: &mut Ui) {
         a.cut_top(10.0);
         let mut list = a.cut_top(list_height(st));
         a.cut_top(10.0);
+        if on == Tab::Stash {
+            stash_categories(ui, &mut list);
+        }
         if on == Tab::Todo {
             ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);
             list.cut_bottom(6.0);
@@ -146,6 +163,7 @@ pub fn draw(ui: &mut Ui) {
         }
         if rows == 0 {
             match on {
+                Tab::Stash if st.sort != Sort::All => ui.empty(list, g::STASH, "Nothing in this category", "Try another category or copy something new"),
                 Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
                 Tab::Todo => ui.empty(list, g::TODO, tr("All done"), tr("Write down what you must not forget")),
                 Tab::Notes if st.notes_denied && st.notice_filter != NoticeFilter::Mail => {
@@ -183,8 +201,11 @@ fn media(ui: &mut Ui, r: Rect) {
     let (st, c) = (ui.st, ui.c);
     let Some(t) = &st.track else { return };
     let tint = music_color(st);
-    let open = player_target(st, &t.app);
     ui.p.fill_gradient(r, 18.0, &[(0.0, tint.alpha(0.26)), (1.0, tint.alpha(0.07))], true);
+    // The card itself opens the full player window; its transport controls keep their smaller spots.
+    let card = ui.spot(r, "Open music window", 18.0, Act::Toggle(What::Music));
+    card.detail = t.title.clone();
+    card.tip = Some("Open music window".into());
     let mut a = r.inset(12.0, 12.0);
     let cover = a.cut_left(92.0);
     match &st.cover {
@@ -194,25 +215,20 @@ fn media(ui: &mut Ui, r: Rect) {
             ui.picture(&IconRef::App(t.app.clone()), cover.center(44.0, 44.0));
         }
     }
-    if let Some(act) = &open {
-        let s = ui.spot(cover, tr("Open"), 13.0, act.clone());
-        s.detail = t.title.clone();
-    }
     a.cut_left(14.0);
     let mut top = a.cut_top(40.0);
     if t.sources > 1 {
         let b = top.cut_right(30.0);
-        ui.icon_button(rect(b.x, b.y, 28.0, 28.0), g::CAST, tr("Another player"), Act::Media(smooth_platform::media::Cmd::Other));
+        let s = ui.icon_button(b.center(28.0, 28.0), g::CAST, tr("Another player"), Act::Media(smooth_platform::media::Cmd::Other));
+        s.tip = Some(tr("Another player").into());
+        top.cut_right(2.0);
     }
+    let arrow = top.cut_right(28.0).center(24.0, 24.0);
+    ui.p.fill(arrow, 12.0, c.well);
+    ui.p.icon(g::RIGHT, arrow.center(16.0, 16.0), 11.0, c.dim);
     let artist = if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist };
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
     ui.text(artist, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
-    if let Some(act) = open {
-        let tw = ui.p.measure(&t.title, 14.5, 600).max(ui.p.measure(artist, 12.5, 400));
-        let hit = rect(top.x - 4.0, top.y, (tw + 8.0).min(top.w + 4.0), top.h);
-        let s = ui.spot(hit, tr("Open"), 8.0, act);
-        s.detail = t.title.clone();
-    }
     let mut keys = a.cut_bottom(32.0);
     let now = t.now();
     if t.duration > 0.0 {
@@ -318,7 +334,7 @@ fn notice_rows(st: &State) -> Vec<NoticeRow> {
 
 fn rows(st: &State, t: Tab) -> usize {
     match t {
-        Tab::Stash => st.stash.items.len(),
+        Tab::Stash => st.stash.find("", st.sort).len(),
         Tab::Todo => st.todos.len(),
         Tab::Notes => notice_rows(st).len(),
     }
@@ -347,7 +363,8 @@ pub fn body(ui: &mut Ui) {
     let h = row_height(t);
     match t {
         Tab::Stash => {
-            for i in &st.stash.items {
+            for id in st.stash.find("", st.sort) {
+                let Some(i) = st.stash.get(id) else { continue };
                 let mut r = a.cut_top(h);
                 let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
                 let title = super::clips::title(i);

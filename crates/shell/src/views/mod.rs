@@ -153,7 +153,7 @@ pub fn key(st: &State, w: &What) -> Key {
             String::new(),
         ),
         What::Island(i) => (format!("{i:?}"), String::new()),
-        What::Home => ("home".into(), format!("{:?}", st.tab)),
+        What::Home => ("home".into(), format!("{:?}{:?}", st.tab, st.sort)),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
@@ -295,6 +295,11 @@ mod tests {
         st.track = Some(track("Another Song", false));
         assert_eq!(change(&music, &key(&st, &What::Music)), Change::Content);
         assert_eq!(change(&music, &key(&st, &What::Home)), Change::Page);
+        // Choosing a Stash category on Home swaps the list under the same header.
+        st.tab = Tab::Stash;
+        let stash = key(&st, &What::Home);
+        st.sort = smooth_core::stash::Sort::Emails;
+        assert_eq!(change(&stash, &key(&st, &What::Home)), Change::Content);
         assert_eq!(change(&key(&st, &What::Quick(Quick::Main)), &key(&st, &What::Quick(Quick::Wifi))), Change::Page);
         assert_eq!(change(&key(&st, &What::Welcome(0)), &key(&st, &What::Welcome(1))), Change::Page);
         assert_eq!(change(&home, &key(&st, &What::Settings(Page::General))), Change::Page);
