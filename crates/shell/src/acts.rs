@@ -221,9 +221,41 @@ impl App {
                 }
             }
             Act::NoteDismiss(id) => self.dismiss(id),
+            Act::MailNoticeOpen(id) => {
+                self.st.mail_notices.retain(|n| n.id != id);
+                self.unsaved.mail_notices = true;
+                self.later(Tick::Save, 500);
+                if self.st.toast.as_ref().is_some_and(|t| matches!(&t.to, To::Mail(mid) if mid == &id)) {
+                    self.st.toast = None;
+                }
+                if self.st.mail.signed_in {
+                    let m = &mut self.st.mail;
+                    m.mode = MailMode::Read;
+                    m.opened = None;
+                    m.loading_msg = true;
+                    m.error = None;
+                    m.notice = None;
+                    m.message_generation = m.message_generation.wrapping_add(1);
+                    let generation = m.message_generation;
+                    self.to.mail.send(crate::mail::Cmd::Open { id: id.clone(), generation });
+                    self.open(What::Mail, Some(at.monitor), None);
+                } else {
+                    self.open(What::Mail, Some(at.monitor), None);
+                }
+                self.dirty |= topic::NOTES | topic::MAIL | topic::VIEW;
+            }
+            Act::MailNoticeDismiss(id) => {
+                self.st.mail_notices.retain(|n| n.id != id);
+                self.unsaved.mail_notices = true;
+                self.later(Tick::Save, 500);
+                self.dirty |= topic::NOTES;
+            }
             Act::NotesClear => {
                 self.to.notes(notify::Cmd::Clear);
                 self.st.notes.clear();
+                self.st.mail_notices.clear();
+                self.unsaved.mail_notices = true;
+                self.later(Tick::Save, 500);
                 self.st.toast = None;
                 self.dirty |= topic::NOTES;
             }

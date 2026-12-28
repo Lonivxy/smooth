@@ -135,6 +135,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                         To::Sender => Act::NoteOpen(t.note.id),
                         To::Thread(id) => Act::Agent(id.clone()),
                         To::Update => Act::Open(What::Update),
+                        To::Mail(id) => Act::MailNoticeOpen(id.clone()),
                     },
                 )
             }

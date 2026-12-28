@@ -93,6 +93,9 @@ pub mod g {
     pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
 }
 
+/// The marker for Gmail notifications, so they get the envelope tile instead of an app lookup.
+pub const MAIL_AUMID: &str = "smooth:gmail";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Button,
@@ -375,8 +378,19 @@ impl<'a, 'p> Ui<'a, 'p> {
             },
         }
     }
+    /// The Gmail envelope tile, used by Gmail toasts, notifications and the notification list.
+    pub fn mail_icon(&self, r: Rect) {
+        let r = r.inset(r.w * 0.04, r.h * 0.04);
+        self.p.fill(r, r.h * 0.28, self.c.accent.alpha(0.2));
+        let glyph = (r.h * 0.6).round();
+        self.p.icon(g::MAIL, r.center(glyph, glyph), r.h * 0.5, self.c.accent);
+    }
     /// Who a notification is from: their picture with the app in the corner, or just the app.
     pub fn sender(&self, n: &smooth_platform::notify::Note, r: Rect) {
+        if n.aumid == MAIL_AUMID {
+            self.mail_icon(r);
+            return;
+        }
         let app = if n.aumid.is_empty() { IconRef::Glyph(g::BELL) } else { IconRef::App(self.st.sender(n)) };
         match n.face.as_ref().filter(|_| self.p.sees(r)).and_then(|f| Some((self.st.icon(&format!("{}{}", crate::icons::FACE, f.path))?, f.round))) {
             Some((b, round)) => {

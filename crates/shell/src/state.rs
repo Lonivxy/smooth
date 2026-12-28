@@ -7,7 +7,7 @@ use smooth_core::date::{minutes, Date};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::ics::Event;
-use smooth_core::mail::{MailCode, MailFilter, MailMessage, MailSummary};
+use smooth_core::mail::{MailCode, MailFilter, MailMessage, MailNotice, MailSummary};
 use smooth_core::release::{Release, Version};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
@@ -336,6 +336,10 @@ pub enum Act {
     MailFilter(MailFilter),
     /// Mark every unread message in Inbox as read.
     MailMarkAllRead,
+    /// Open a Gmail message from Smooth's notification list.
+    MailNoticeOpen(String),
+    /// Dismiss one Gmail notice.
+    MailNoticeDismiss(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -385,6 +389,8 @@ pub enum To {
     /// A thread of T3 Code.
     Thread(String),
     Update,
+    /// A Gmail message id: clicking the pill toast opens it in Gmail.
+    Mail(String),
 }
 
 /// What is known about new versions.
@@ -498,6 +504,8 @@ pub struct State {
     pub top: Vec<os::stats::Process>,
 
     pub notes: Vec<os::notify::Note>,
+    /// Gmail new-mail notices, mixed into the Notifications tab and kept until dismissed or cleared.
+    pub mail_notices: Vec<MailNotice>,
     pub notes_denied: bool,
     pub toast: Option<Toast>,
     /// The threads of T3 Code, once they are known.
@@ -593,6 +601,7 @@ impl State {
             traffic: Default::default(),
             top: vec![],
             notes: vec![],
+            mail_notices: vec![],
             notes_denied: false,
             toast: None,
             code: None,
@@ -803,7 +812,7 @@ impl State {
         v
     }
     pub fn unread(&self) -> usize {
-        self.notes.len()
+        self.notes.len() + self.mail_notices.len()
     }
 }
 

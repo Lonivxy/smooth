@@ -254,11 +254,29 @@ fn timer(ui: &mut Ui, r: Rect) {
     ui.edit(a, Field::Timer, tr("Timer: 1h 30…"), 13.0);
 }
 
+enum NoticeRow {
+    Win(usize),
+    Mail(usize),
+}
+
+/// Windows notifications and Gmail new-mail notices in one list, newest first.
+fn notice_rows(st: &State) -> Vec<NoticeRow> {
+    let mut rows: Vec<NoticeRow> = (0..st.notes.len()).map(NoticeRow::Win).chain((0..st.mail_notices.len()).map(NoticeRow::Mail)).collect();
+    rows.sort_by(|a, b| {
+        let at = |row: &NoticeRow| match row {
+            NoticeRow::Win(i) => st.notes[*i].at,
+            NoticeRow::Mail(i) => st.mail_notices[*i].at,
+        };
+        at(b).cmp(&at(a))
+    });
+    rows
+}
+
 fn rows(st: &State, t: Tab) -> usize {
     match t {
         Tab::Stash => st.stash.items.len(),
         Tab::Todo => st.todos.len(),
-        Tab::Notes => st.notes.len(),
+        Tab::Notes => st.notes.len() + st.mail_notices.len(),
     }
 }
 fn row_height(t: Tab) -> f32 {
@@ -333,18 +351,43 @@ pub fn body(ui: &mut Ui) {
             }
         }
         Tab::Notes => {
-            for n in &st.notes {
+            for row in notice_rows(st) {
                 let mut r = a.cut_top(h);
                 let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
-                ui.spot(hit, &format!("{}: {}. {}", n.app, n.title, n.body), 12.0, Act::NoteOpen(n.id));
-                r.cut_left(8.0);
-                ui.sender(n, r.cut_left(34.0).center(32.0, 32.0));
-                r.cut_left(10.0);
-                ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
-                ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
-                ui.text(&n.title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
-                let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
-                ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
+                match row {
+                    NoticeRow::Win(i) => {
+                        let n = &st.notes[i];
+                        ui.spot(hit, &format!("{}: {}. {}", n.app, n.title, n.body), 12.0, Act::NoteOpen(n.id));
+                        r.cut_left(8.0);
+                        ui.sender(n, r.cut_left(34.0).center(32.0, 32.0));
+                        r.cut_left(10.0);
+                        ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
+                        ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
+                        ui.text(&n.title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
+                        let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
+                        ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
+                    }
+                    NoticeRow::Mail(i) => {
+                        let n = &st.mail_notices[i];
+                        let title = if n.from.is_empty() { n.email.as_str() } else { n.from.as_str() };
+                        // Plain English like the rest of Gmail, so no new translation keys.
+                        let body = if let Some(code) = &n.code {
+                            format!("Verification code {code} · {}", n.subject)
+                        } else if n.snippet.is_empty() {
+                            n.subject.clone()
+                        } else {
+                            format!("{} · {}", n.subject, n.snippet)
+                        };
+                        ui.spot(hit, &format!("Gmail: {title}. {body}"), 12.0, Act::MailNoticeOpen(n.id.clone()));
+                        r.cut_left(8.0);
+                        ui.mail_icon(r.cut_left(34.0).center(32.0, 32.0));
+                        r.cut_left(10.0);
+                        ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::MailNoticeDismiss(n.id.clone()));
+                        ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
+                        ui.text(title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
+                        ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
+                    }
+                }
             }
             ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
         }

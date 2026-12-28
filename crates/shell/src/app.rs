@@ -108,6 +108,7 @@ pub struct Unsaved {
     pub own: bool,
     pub stash: bool,
     pub screen: bool,
+    pub mail_notices: bool,
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
@@ -262,6 +263,7 @@ impl App {
         st.own = store::load(&file("events.json"));
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
+        st.mail_notices = store::load(&file("mail-notices.json"));
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
@@ -1306,17 +1308,34 @@ impl App {
                         }
                     }
                 }
+                // New mail joins Smooth's notification list, newest first, even in quiet mode.
+                let mut added = false;
+                for nm in new_mail.iter().rev() {
+                    if self.st.mail_notices.iter().any(|n| n.id == nm.id) {
+                        continue;
+                    }
+                    let code = self.st.mail.codes.iter().find(|c| c.message_id == nm.id).map(|c| c.code.clone()).or_else(|| smooth_core::mail::extract_code(&nm.subject, &nm.snippet));
+                    self.st.mail_notices.insert(0, smooth_core::mail::MailNotice::from_summary(nm, code, util::now()));
+                    added = true;
+                }
+                if added {
+                    self.st.mail_notices.truncate(50);
+                    self.unsaved.mail_notices = true;
+                    self.later(Tick::Save, 500);
+                    self.dirty |= topic::NOTES;
+                }
                 if !self.quiet() && !self.game {
                     if let Some(c) = fresh.first() {
-                        let body = format!("{} · Click the code on the bar to copy", c.code);
-                        self.say("Gmail verification code", &body);
+                        let title = format!("Verification code · {}", c.from);
+                        let body = format!("{} · {}", c.code, c.subject);
+                        self.say_mail(&c.message_id, &title, &body);
                     } else if let Some(n) = new_mail.first() {
                         let from = if n.from.is_empty() { n.email.as_str() } else { n.from.as_str() };
                         let mut body = n.subject.clone();
                         if new_mail.len() > 1 {
                             body.push_str(&format!(" (+{} more)", new_mail.len() - 1));
                         }
-                        self.say(&format!("New mail from {from}"), &body);
+                        self.say_mail(&n.id, &format!("New mail from {from}"), &body);
                     }
                 }
             }
@@ -2120,6 +2139,13 @@ impl App {
             self.dirty |= topic::NOTES;
         }
     }
+    /// A Gmail message in the pill, styled like a notification; clicking it opens that message.
+    pub fn say_mail(&mut self, message_id: &str, title: &str, body: &str) {
+        let n = notify::Note { id: 0, app: "Gmail".into(), aumid: crate::ui::MAIL_AUMID.into(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None };
+        self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Mail(message_id.to_string()) });
+        crate::uia::announce(self, &format!("{title} {body}"));
+        self.dirty |= topic::NOTES;
+    }
     /// A message of our own.
     pub fn say(&mut self, title: &str, body: &str) {
         let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None };
@@ -2456,6 +2482,9 @@ impl App {
         }
         if u.screen {
             ok &= store::save(&file("screen.json"), &st.screen).is_ok();
+        }
+        if u.mail_notices {
+            ok &= store::save(&file("mail-notices.json"), &st.mail_notices).is_ok();
         }
         if !ok {
             // The disk may be full or busy; what is not written yet is not forgotten.

@@ -13,7 +13,7 @@ use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Sky, Town, Weather};
 use smooth_core::i18n::tr;
 use smooth_core::ics::Event;
-use smooth_core::mail::{MailCode, MailMessage, MailSummary};
+use smooth_core::mail::{MailCode, MailMessage, MailNotice, MailSummary};
 use smooth_core::release::{Note, Release, Version};
 use smooth_core::removal::{Entry, Remove};
 use smooth_core::stash::{Picture, Sort, StashKind};
@@ -774,6 +774,26 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.notes = vec![
         note(1, "Mail", "MSEdge", "Olek Kowal", "Are we still on for tomorrow? I can bring the prints.", 240),
         note(2, "Calendar", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Design review", "Starts in 15 minutes in the small room", 3000),
+    ];
+    st.mail_notices = vec![
+        MailNotice {
+            id: "demo-notice-1".into(),
+            from: "Grace Hopper".into(),
+            email: "grace@example.com".into(),
+            subject: "Your verification code".into(),
+            snippet: "Your verification code is 482913. It expires in 10 minutes.".into(),
+            at: utc - 90,
+            code: Some("482913".into()),
+        },
+        MailNotice {
+            id: "demo-notice-2".into(),
+            from: "Alan Turing".into(),
+            email: "alan@example.com".into(),
+            subject: "Re: Lunch on Thursday?".into(),
+            snippet: "Thursday works for me. There is a small place near the station.".into(),
+            at: utc - 900,
+            code: None,
+        },
     ];
     st.code = Some(Code { digits: "482913".into(), from: "Messages".into(), copied: false, until: Instant::now() + Duration::from_secs(60) });
     for (t, k) in [

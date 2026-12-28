@@ -107,6 +107,33 @@ pub struct MailCode {
     pub date: i64,
 }
 
+/// A new-mail notice kept in Smooth's notification list until dismissed or cleared.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MailNotice {
+    pub id: String,
+    pub from: String,
+    pub email: String,
+    pub subject: String,
+    pub snippet: String,
+    /// Seconds since 1970, UTC.
+    pub at: i64,
+    /// A verification code found in the message, shown in the notification and its reader.
+    pub code: Option<String>,
+}
+impl MailNotice {
+    pub fn from_summary(n: &MailSummary, code: Option<String>, now: i64) -> MailNotice {
+        MailNotice {
+            id: n.id.clone(),
+            from: if n.from.is_empty() { n.email.clone() } else { n.from.clone() },
+            email: n.email.clone(),
+            subject: n.subject.clone(),
+            snippet: n.snippet.clone(),
+            at: if n.date > 0 { n.date } else { now },
+            code,
+        }
+    }
+}
+
 /// What Google's token endpoint gives back.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct TokenReply {
