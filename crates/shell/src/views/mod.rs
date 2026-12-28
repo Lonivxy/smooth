@@ -3,6 +3,7 @@ pub mod bar;
 pub mod clips;
 pub mod home;
 pub mod mail;
+pub mod mail_rich;
 pub mod menu;
 pub mod quick;
 pub mod settings;

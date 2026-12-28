@@ -336,6 +336,22 @@ fn demo_mail(st: &mut State, name: &str) {
                 } else {
                     "Hi Ada,\n\nThe new diagnostics are much easier to read. I put the timing table and the two open questions in the shared folder for everyone to look at before Friday.\n\nThe first question is whether the error should point at the whole line or only the part that went wrong. The second is how much detail belongs in the summary. My own feeling is that a short, calm sentence is better than a long list of guesses.\n\nThanks again for trying the early build.\n\nGrace".into()
                 },
+                html: if code_mail {
+                    None
+                } else {
+                    Some(
+                        r##"<div style="display:none">A short preview that must stay hidden.</div>
+                        <h1>Notes from the compiler meeting</h1>
+                        <p>Hi Ada,</p>
+                        <p>The new <b>diagnostics</b> are much easier to read. I put the timing table and the two open questions in the shared folder for everyone to look at before <i>Friday</i>.</p>
+                        <p><a href="https://example.com/timing">Open the timing table</a></p>
+                        <hr>
+                        <ul><li>Should the error point at the whole line or only the part that went wrong?</li><li>How much detail belongs in the summary?</li></ul>
+                        <blockquote><p>A short, calm sentence is better than a long list of guesses.</p></blockquote>
+                        <p>Thanks again for trying the early build,<br>Grace</p>"##
+                            .into(),
+                    )
+                },
                 message_id: "<demo-1@example.com>".into(),
             });
             if code_mail {

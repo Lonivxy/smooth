@@ -39,6 +39,8 @@ pub struct MailMessage {
     /// Seconds since 1970, UTC.
     pub date: i64,
     pub body: String,
+    /// The message's HTML body, when it has one; rendered with `parse_html`.
+    pub html: Option<String>,
     /// The RFC 5322 Message-ID, for threading a reply.
     pub message_id: String,
 }
@@ -608,8 +610,66 @@ pub fn parse_message(json: &str) -> Option<MailMessage> {
         subject: if subject.is_empty() { "(no subject)".into() } else { subject },
         date: v.get("internalDate").map(secs_from_ms).unwrap_or(0),
         body,
+        html: (!html.trim().is_empty()).then(|| html.chars().take(400_000).collect()),
         message_id: header_value(&headers, "Message-ID").trim().to_string(),
     })
+}
+
+fn decode_entity(ent: &str) -> Option<char> {
+    match ent {
+        "nbsp" => Some('\u{00a0}'),
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" | "#39" => Some('\''),
+        "mdash" => Some('—'),
+        "ndash" => Some('–'),
+        "hellip" => Some('…'),
+        "rsquo" => Some('\u{2019}'),
+        "lsquo" => Some('\u{2018}'),
+        "ldquo" => Some('\u{201c}'),
+        "rdquo" => Some('\u{201d}'),
+        "copy" => Some('©'),
+        "reg" => Some('®'),
+        "trade" => Some('™'),
+        "zwnj" => Some('\u{200c}'),
+        "zwj" => Some('\u{200d}'),
+        "middot" => Some('·'),
+        "bull" => Some('•'),
+        "laquo" => Some('«'),
+        "raquo" => Some('»'),
+        "times" => Some('×'),
+        _ => ent
+            .strip_prefix("#x")
+            .or_else(|| ent.strip_prefix("#X"))
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
+            .and_then(char::from_u32),
+    }
+}
+
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s.as_bytes()[i] == b'&' {
+            if let Some(k) = s[i..].find(';').filter(|k| *k <= 12) {
+                if let Some(c) = decode_entity(&s[i + 1..i + k]) {
+                    out.push(c);
+                    i += k + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Readable text from HTML mail. Drops scripts, styles and tags, keeps line breaks and entities.
@@ -653,30 +713,7 @@ pub fn html_to_text(html: &str) -> String {
         if b == b'&' {
             if let Some(semi) = html[i..].find(';').filter(|k| *k <= 10) {
                 let ent = &html[i + 1..i + semi];
-                let decoded = match ent {
-                    "nbsp" => Some('\u{00a0}'),
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" | "#39" => Some('\''),
-                    "mdash" => Some('—'),
-                    "ndash" => Some('–'),
-                    "hellip" => Some('…'),
-                    "rsquo" => Some('\u{2019}'),
-                    "lsquo" => Some('\u{2018}'),
-                    "ldquo" => Some('\u{201c}'),
-                    "rdquo" => Some('\u{201d}'),
-                    "copy" => Some('©'),
-                    "reg" => Some('®'),
-                    "trade" => Some('™'),
-                    _ => ent
-                        .strip_prefix("#x")
-                        .or_else(|| ent.strip_prefix("#X"))
-                        .and_then(|h| u32::from_str_radix(h, 16).ok())
-                        .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
-                        .and_then(char::from_u32),
-                };
+                let decoded = decode_entity(ent);
                 if let Some(c) = decoded {
                     out.push(c);
                     i += semi + 1;
@@ -708,6 +745,501 @@ pub fn html_to_text(html: &str) -> String {
         }
     }
     clean.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
+// ---------------------------------------------------------------- Rich HTML mail
+
+/// A block in an HTML mail, sanitised into readable structure. No scripts, styles, remote
+/// images or hidden preview text survive.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HtmlKind {
+    Paragraph,
+    Heading(u8),
+    Code,
+    Rule,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HtmlSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub code: bool,
+    /// Only `http`, `https` and `mailto` links survive.
+    pub link: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct HtmlBlock {
+    pub kind: HtmlKind,
+    pub spans: Vec<HtmlSpan>,
+    pub indent: u8,
+    pub marker: Option<String>,
+    pub quote: bool,
+}
+
+enum HtmlToken {
+    Open { name: String, attrs: String, self_closing: bool },
+    Close(String),
+    Text(String),
+}
+
+fn tokenize_html(html: &str) -> Vec<HtmlToken> {
+    let b = html.as_bytes();
+    let n = b.len();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < n {
+        if b[i] == b'<' {
+            if html[i..].starts_with("<!--") {
+                i = html[i + 4..].find("-->").map_or(n, |k| i + 4 + k + 3);
+                continue;
+            }
+            if html[i..].starts_with("<!") || html[i..].starts_with("<?") {
+                i = html[i..].find('>').map_or(n, |k| i + k + 1);
+                continue;
+            }
+            let mut j = i + 1;
+            let mut quote = 0u8;
+            while j < n {
+                let c = b[j];
+                if quote != 0 {
+                    if c == quote {
+                        quote = 0;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    quote = c;
+                } else if c == b'>' {
+                    break;
+                }
+                j += 1;
+            }
+            if j >= n {
+                break;
+            }
+            let raw = html[i + 1..j].trim();
+            i = j + 1;
+            if raw.is_empty() {
+                continue;
+            }
+            let bytes = raw.as_bytes();
+            let closing = bytes[0] == b'/';
+            let start = usize::from(closing);
+            let mut k = start;
+            while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'-' | b':' | b'_')) {
+                k += 1;
+            }
+            if k == start {
+                continue;
+            }
+            let name = raw[start..k].to_ascii_lowercase();
+            let attrs = raw[k..].to_string();
+            if closing {
+                out.push(HtmlToken::Close(name));
+            } else {
+                out.push(HtmlToken::Open { name, self_closing: attrs.trim_end().ends_with('/'), attrs });
+            }
+        } else {
+            let next = html[i..].find('<').map_or(n, |k| i + k);
+            out.push(HtmlToken::Text(html[i..next].to_string()));
+            i = next;
+        }
+    }
+    out
+}
+
+fn attr_value(attrs: &str, name: &str) -> Option<String> {
+    let b = attrs.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+            i += 1;
+        }
+        let start = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'/' {
+            i += 1;
+        }
+        if start == i {
+            i += 1;
+            continue;
+        }
+        let key = attrs[start..i].to_ascii_lowercase();
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < b.len() && b[i] == b'=' {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                i += 1;
+                let vstart = i;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+                value = attrs[vstart..i].to_string();
+                if i < b.len() {
+                    i += 1;
+                }
+            } else {
+                let vstart = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+                    i += 1;
+                }
+                value = attrs[vstart..i].to_string();
+            }
+        }
+        if key == name {
+            return Some(value);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Default)]
+struct StyleFlags {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+impl StyleFlags {
+    fn any(self) -> bool {
+        self.bold || self.italic || self.underline
+    }
+}
+
+fn style_flags(attrs: &str) -> StyleFlags {
+    let mut flags = StyleFlags::default();
+    let Some(style) = attr_value(attrs, "style") else { return flags };
+    for decl in style.split(';') {
+        let Some((prop, value)) = decl.split_once(':') else { continue };
+        let (prop, value) = (prop.trim().to_ascii_lowercase(), value.trim().to_ascii_lowercase());
+        match prop.as_str() {
+            "font-weight" => {
+                if value == "bold" || value == "bolder" || value.parse::<u32>().is_ok_and(|n| n >= 600) {
+                    flags.bold = true;
+                }
+            }
+            "font-style" => {
+                if value.starts_with("italic") || value.starts_with("oblique") {
+                    flags.italic = true;
+                }
+            }
+            "text-decoration" | "text-decoration-line" => {
+                if value.contains("underline") {
+                    flags.underline = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    flags
+}
+
+fn clean_href(raw: &str) -> Option<String> {
+    let decoded = decode_entities(raw.trim());
+    let s: String = decoded.chars().filter(|c| !c.is_control()).collect();
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        Some(s)
+    } else if s.starts_with("//") {
+        Some(format!("https:{s}"))
+    } else {
+        None
+    }
+}
+
+fn collapse_ws(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    let ws = |c: char| c.is_whitespace() || c == '\u{00a0}';
+    let lead = s.chars().next().is_some_and(ws);
+    let trail = s.chars().last().is_some_and(ws);
+    let mut out = String::new();
+    let mut pending = false;
+    for ch in s.chars() {
+        if ws(ch) {
+            if !out.is_empty() {
+                pending = true;
+            }
+        } else {
+            if pending {
+                out.push(' ');
+                pending = false;
+            }
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        return " ".into();
+    }
+    let mut res = String::new();
+    if lead {
+        res.push(' ');
+    }
+    res.push_str(&out);
+    if trail && !res.ends_with(' ') {
+        res.push(' ');
+    }
+    res
+}
+
+struct HtmlBuilder {
+    blocks: Vec<HtmlBlock>,
+    spans: Vec<HtmlSpan>,
+    style: HtmlSpan,
+    /// Previous style for each open inline/formatting tag.
+    style_stack: Vec<(String, HtmlSpan)>,
+    kind: HtmlKind,
+    quote_depth: u8,
+    /// Each list: (ordered, next counter).
+    lists: Vec<(bool, u32)>,
+    pending_marker: Option<String>,
+    in_pre: bool,
+}
+
+impl HtmlBuilder {
+    fn new() -> Self {
+        HtmlBuilder { blocks: vec![], spans: vec![], style: HtmlSpan::default(), style_stack: vec![], kind: HtmlKind::Paragraph, quote_depth: 0, lists: vec![], pending_marker: None, in_pre: false }
+    }
+    fn push_style(&mut self, tag: &str) {
+        self.style_stack.push((tag.to_string(), self.style.clone()));
+    }
+    fn pop_style(&mut self, tag: &str) {
+        if let Some(pos) = self.style_stack.iter().rposition(|(n, _)| n == tag) {
+            while self.style_stack.len() > pos {
+                if let Some((_, prev)) = self.style_stack.pop() {
+                    self.style = prev;
+                }
+            }
+        }
+    }
+    fn apply_flags(&mut self, flags: StyleFlags) {
+        self.style.bold |= flags.bold;
+        self.style.italic |= flags.italic;
+        self.style.underline |= flags.underline;
+    }
+    fn push_text(&mut self, raw: &str) {
+        let decoded = decode_entities(raw);
+        let text = if self.in_pre { decoded.replace("\r\n", "\n").replace('\r', "\n") } else { collapse_ws(&decoded.replace('\0', "")) };
+        if text.is_empty() {
+            return;
+        }
+        let mut span = self.style.clone();
+        span.text = text;
+        self.spans.push(span);
+    }
+    fn push_literal(&mut self, text: &str) {
+        let mut span = self.style.clone();
+        span.text = text.to_string();
+        self.spans.push(span);
+    }
+    fn set_marker(&mut self) {
+        if let Some((ordered, counter)) = self.lists.last_mut() {
+            if *ordered {
+                *counter += 1;
+                self.pending_marker = Some(format!("{}.", *counter));
+            } else {
+                self.pending_marker = Some("•".into());
+            }
+        }
+    }
+    fn flush(&mut self) {
+        let marker = self.pending_marker.take();
+        if self.kind == HtmlKind::Code {
+            let text: String = self.spans.drain(..).map(|s| s.text).collect();
+            let text = text.trim_matches('\n');
+            if !text.trim().is_empty() {
+                self.blocks.push(HtmlBlock {
+                    kind: HtmlKind::Code,
+                    spans: vec![HtmlSpan { text: text.to_string(), code: true, ..Default::default() }],
+                    indent: (self.lists.len() as u8).min(6),
+                    marker,
+                    quote: self.quote_depth > 0,
+                });
+            }
+            return;
+        }
+        // Trim spaces at the edges of the block, then merge look-alike neighbours.
+        while let Some(first) = self.spans.first_mut() {
+            let trimmed = first.text.trim_start().to_string();
+            if trimmed.is_empty() {
+                self.spans.remove(0);
+            } else {
+                first.text = trimmed;
+                break;
+            }
+        }
+        while let Some(last) = self.spans.last_mut() {
+            let trimmed = last.text.trim_end().to_string();
+            if trimmed.is_empty() {
+                self.spans.pop();
+            } else {
+                last.text = trimmed;
+                break;
+            }
+        }
+        let mut merged: Vec<HtmlSpan> = vec![];
+        for span in self.spans.drain(..) {
+            if span.text.is_empty() {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if last.bold == span.bold && last.italic == span.italic && last.underline == span.underline && last.code == span.code && last.link == span.link {
+                    last.text.push_str(&span.text);
+                    continue;
+                }
+            }
+            merged.push(span);
+        }
+        if !merged.is_empty() {
+            let kind = std::mem::replace(&mut self.kind, HtmlKind::Paragraph);
+            self.blocks.push(HtmlBlock { kind, spans: merged, indent: (self.lists.len() as u8).min(6), marker, quote: self.quote_depth > 0 });
+        }
+    }
+}
+
+/// Turns an HTML mail body into simple blocks and inline spans that Smooth can draw: headings,
+/// paragraphs, bold/italic/underline/inline code, safe links, lists, quotes, code blocks and rules.
+/// Scripts, styles, hidden preview text and remote images are dropped.
+pub fn parse_html(html: &str) -> Vec<HtmlBlock> {
+    let mut b = HtmlBuilder::new();
+    let mut skip: Option<(String, usize)> = None;
+    for tok in tokenize_html(html) {
+        match tok {
+            HtmlToken::Text(t) => {
+                if skip.is_none() {
+                    b.push_text(&t);
+                }
+            }
+            HtmlToken::Open { name, attrs, self_closing } => {
+                if let Some((stag, depth)) = &mut skip {
+                    if !self_closing && *stag == name {
+                        *depth += 1;
+                    }
+                    continue;
+                }
+                let lower_attrs = attrs.to_ascii_lowercase();
+                let hidden = ["display:none", "display: none", "visibility:hidden", "visibility: hidden", "mso-hide:all"].iter().any(|x| lower_attrs.replace(' ', "").contains(&x.replace(' ', "")));
+                if !self_closing && (matches!(name.as_str(), "script" | "style" | "head" | "title" | "noscript" | "svg" | "template") || hidden) {
+                    skip = Some((name, 1));
+                    continue;
+                }
+                match name.as_str() {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        b.flush();
+                        b.kind = HtmlKind::Heading(name[1..].parse::<u8>().unwrap_or(2));
+                    }
+                    "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" | "center" | "table" | "tbody" | "thead" | "tr" | "td" | "th" => {
+                        b.flush();
+                        let flags = style_flags(&attrs);
+                        if flags.any() {
+                            b.push_style(&name);
+                            b.apply_flags(flags);
+                        }
+                    }
+                    "ul" | "ol" => {
+                        b.flush();
+                        b.lists.push((name == "ol", 0));
+                    }
+                    "li" => {
+                        b.flush();
+                        b.set_marker();
+                    }
+                    "blockquote" => {
+                        b.flush();
+                        b.quote_depth = b.quote_depth.saturating_add(1);
+                    }
+                    "pre" => {
+                        b.flush();
+                        b.kind = HtmlKind::Code;
+                        b.in_pre = true;
+                    }
+                    "hr" => {
+                        b.flush();
+                        b.blocks.push(HtmlBlock { kind: HtmlKind::Rule, spans: vec![], indent: 0, marker: None, quote: false });
+                    }
+                    "br" => {
+                        if b.in_pre {
+                            b.push_literal("\n");
+                        } else {
+                            b.flush();
+                        }
+                    }
+                    "b" | "strong" => {
+                        b.push_style(&name);
+                        b.style.bold = true;
+                    }
+                    "i" | "em" => {
+                        b.push_style(&name);
+                        b.style.italic = true;
+                    }
+                    "u" | "ins" => {
+                        b.push_style(&name);
+                        b.style.underline = true;
+                    }
+                    "code" | "kbd" | "samp" | "tt" => {
+                        b.push_style(&name);
+                        b.style.code = true;
+                    }
+                    "a" => {
+                        b.push_style(&name);
+                        b.style.link = attr_value(&attrs, "href").and_then(|h| clean_href(&h));
+                    }
+                    "span" | "font" | "small" | "label" | "sub" | "sup" => {
+                        let flags = style_flags(&attrs);
+                        if flags.any() {
+                            b.push_style(&name);
+                            b.apply_flags(flags);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            HtmlToken::Close(name) => {
+                if let Some((stag, depth)) = &mut skip {
+                    if *stag == name {
+                        *depth = depth.saturating_sub(1);
+                        if *depth == 0 {
+                            skip = None;
+                        }
+                    }
+                    continue;
+                }
+                match name.as_str() {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        b.flush();
+                        b.kind = HtmlKind::Paragraph;
+                    }
+                    "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" | "center" | "table" | "tbody" | "thead" | "tr" | "td" | "th" => {
+                        b.flush();
+                        b.pop_style(&name);
+                    }
+                    "li" => b.flush(),
+                    "ul" | "ol" => {
+                        b.flush();
+                        b.lists.pop();
+                    }
+                    "blockquote" => {
+                        b.flush();
+                        b.quote_depth = b.quote_depth.saturating_sub(1);
+                    }
+                    "pre" => {
+                        b.flush();
+                        b.in_pre = false;
+                        b.kind = HtmlKind::Paragraph;
+                    }
+                    "b" | "strong" | "i" | "em" | "u" | "ins" | "code" | "kbd" | "samp" | "tt" | "a" | "span" | "font" | "small" | "label" | "sub" | "sup" => b.pop_style(&name),
+                    _ => {}
+                }
+            }
+        }
+    }
+    b.flush();
+    b.blocks
 }
 
 // ---------------------------------------------------------------- Verification codes
@@ -1183,6 +1715,44 @@ mod tests {
     }
 
     #[test]
+    fn html_mail_becomes_styled_safe_blocks() {
+        let html = r##"<html><head><style>.x{color:red}</style></head><body>
+            <div style="display:none">Secret preheader</div>
+            <h1>Move your model config</h1>
+            <p>Hi <b>Lonivxy</b>, <a href="https://openrouter.ai/x?a=1&amp;b=2">create a preset</a> today.</p>
+            <hr>
+            <ul><li>First <i>item</i></li><li>Second</li></ul>
+            <ol><li>Step one</li></ol>
+            <blockquote><p>Quoted advice</p></blockquote>
+            <pre>line 1
+line 2</pre>
+            <script>alert(1)</script>
+            <p><a href="javascript:alert(1)">bad link</a></p>
+        </body></html>"##;
+        let blocks = parse_html(html);
+        assert_eq!(blocks[0].kind, HtmlKind::Heading(1));
+        assert_eq!(blocks[0].spans[0].text, "Move your model config");
+        assert!(!blocks.iter().any(|b| b.spans.iter().any(|s| s.text.contains("Secret"))));
+        assert!(!blocks.iter().any(|b| b.spans.iter().any(|s| s.text.contains("alert"))));
+        let para = blocks.iter().find(|b| b.spans.first().is_some_and(|s| s.text.starts_with("Hi "))).unwrap();
+        assert!(para.spans.iter().any(|s| s.text == "Lonivxy" && s.bold));
+        let link = para.spans.iter().find(|s| s.link.is_some()).unwrap();
+        assert_eq!(link.text, "create a preset");
+        assert_eq!(link.link.as_deref(), Some("https://openrouter.ai/x?a=1&b=2"));
+        assert!(blocks.iter().any(|b| b.kind == HtmlKind::Rule));
+        let items: Vec<_> = blocks.iter().filter(|b| b.marker.is_some()).collect();
+        assert_eq!(items.iter().map(|b| b.marker.clone().unwrap()).collect::<Vec<_>>(), ["•", "•", "1."]);
+        assert!(items[0].spans.iter().any(|s| s.text == "item" && s.italic));
+        assert!(blocks.iter().any(|b| b.quote && b.spans[0].text == "Quoted advice"));
+        let code = blocks.iter().find(|b| b.kind == HtmlKind::Code).unwrap();
+        assert!(blocks.iter().any(|b| b.kind == HtmlKind::Code && b.spans[0].text == "line 1\nline 2"), "{code:?}");
+        let bad = blocks.iter().find(|b| b.spans.first().is_some_and(|s| s.text == "bad link")).unwrap();
+        assert!(bad.spans[0].link.is_none());
+        // A display:none style with spacing must hide its content too.
+        assert!(parse_html("<div style=\"display: none\">hidden</div><p>shown</p>").iter().all(|b| b.spans.iter().all(|s| s.text != "hidden")));
+    }
+
+    #[test]
     fn gmail_json_is_read() {
         let list = r#"{"messages":[{"id":"m1","threadId":"t1"},{"id":"m2"}],"nextPageToken":"page2"}"#;
         assert_eq!(parse_list_ids(list), vec!["m1", "m2"]);
@@ -1208,8 +1778,11 @@ mod tests {
         assert_eq!(m.to, "Me <me@b.c>");
         assert_eq!(m.message_id, "<m2@mail>");
         assert_eq!(m.from_email, "a@b.c");
+        assert!(m.html.as_deref().is_some_and(|h| h.contains("<b>HTML</b>")));
         let html_only = full.replace("UGxhaW4gdGV4dA", "");
-        assert_eq!(parse_message(&html_only).unwrap().body, "HTML");
+        let hm = parse_message(&html_only).unwrap();
+        assert_eq!(hm.body, "HTML");
+        assert!(hm.html.is_some());
         let tok = parse_token_reply(r#"{"access_token":"at","refresh_token":"rt","expires_in":3599}"#);
         assert_eq!((tok.access_token.as_deref(), tok.refresh_token.as_deref(), tok.expires_in), (Some("at"), Some("rt"), Some(3599)));
         assert!(friendly_error(400, r#"{"error":"invalid_grant","error_description":"Bad Request"}"#).contains("expired"));
