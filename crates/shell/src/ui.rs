@@ -84,6 +84,9 @@ pub mod g {
     pub const PICKER: char = '\u{EF3C}';
     pub const ACCESS: char = '\u{E776}';
     pub const EDIT: char = '\u{E70F}';
+    pub const MAIL: char = '\u{E715}';
+    pub const SEND: char = '\u{E724}';
+    pub const REPLY: char = '\u{E97A}';
     pub const KEY: char = '\u{E8D7}';
     pub const STOP: char = '\u{E71A}';
     pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
@@ -321,7 +324,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
-        let secret = f == Field::WifiPassword;
+        let secret = matches!(f, Field::WifiPassword | Field::MailClientSecret);
         let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
         let shown = mask(if on { t.display_text() } else { t.text.clone() });
         if shown.is_empty() {
@@ -392,6 +395,86 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.center(title, rect(a.x, a.y + 32.0, a.w, 20.0), 13.0, 600, self.c.dim);
         self.center(sub, rect(a.x, a.y + 52.0, a.w, 18.0), 12.0, 400, self.c.faint);
     }
+}
+
+/// Visual lines of a multi-line text field, wrapped to `width`. Each line is `(start, end, text)`
+/// in character positions, so the caret and clicks can be mapped onto it.
+pub fn body_lines(sh: &smooth_compose::painter::Shared, text: &str, width: f32, size: f32) -> Vec<(usize, usize, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut p = 0;
+    loop {
+        let end = chars[p..].iter().position(|c| *c == '\n').map_or(chars.len(), |i| p + i);
+        let (mut line_start, mut line) = (p, String::new());
+        let mut i = p;
+        while i < end {
+            if chars[i] == ' ' {
+                line.push(' ');
+                i += 1;
+                continue;
+            }
+            let ws = i;
+            while i < end && chars[i] != ' ' {
+                i += 1;
+            }
+            let word: String = chars[ws..i].iter().collect();
+            if !line.is_empty() && sh.measure(&format!("{line}{word}"), size, 400, None).0 > width {
+                out.push((line_start, ws, line.trim_end().to_string()));
+                line.clear();
+                line_start = ws;
+            }
+            if line.is_empty() && sh.measure(&word, size, 400, None).0 > width {
+                for (k, c) in chars[ws..i].iter().enumerate() {
+                    if !line.is_empty() && sh.measure(&format!("{line}{c}"), size, 400, None).0 > width {
+                        out.push((line_start, ws + k, line.clone()));
+                        line.clear();
+                        line_start = ws + k;
+                    }
+                    line.push(*c);
+                }
+            } else {
+                line.push_str(&word);
+            }
+        }
+        out.push((line_start, end, line.trim_end().to_string()));
+        if end >= chars.len() {
+            break;
+        }
+        p = end + 1;
+        if p == chars.len() {
+            out.push((p, p, String::new()));
+            break;
+        }
+    }
+    out
+}
+
+/// Where a character position sits inside wrapped text: offset from the text's left and top.
+pub fn body_caret(sh: &smooth_compose::painter::Shared, text: &str, width: f32, size: f32, index: usize, line_h: f32) -> (f32, f32) {
+    let lines = body_lines(sh, text, width, size);
+    let mut y = 0.0;
+    for (i, (start, end, line)) in lines.iter().enumerate() {
+        let last = i + 1 == lines.len();
+        if index <= *end || last {
+            let at = index.saturating_sub(*start).min(line.chars().count());
+            let prefix: String = line.chars().take(at).collect();
+            return (sh.measure(&prefix, size, 400, None).0, y);
+        }
+        y += line_h;
+    }
+    (0.0, y)
+}
+
+/// Character position under a point inside wrapped text.
+pub fn body_hit(sh: &smooth_compose::painter::Shared, text: &str, width: f32, size: f32, x: f32, y: f32, line_h: f32) -> usize {
+    let lines = body_lines(sh, text, width, size);
+    if lines.is_empty() {
+        return 0;
+    }
+    let row = ((y.max(0.0) / line_h).floor() as usize).min(lines.len() - 1);
+    let (start, end, line) = &lines[row];
+    let off = sh.char_at(line, size, 400, x).min(*end - *start);
+    (*start + off).min(text.chars().count())
 }
 
 pub fn letter(p: &Painter, c: &Palette, name: &str, r: Rect) {

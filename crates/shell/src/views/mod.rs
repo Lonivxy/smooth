@@ -2,6 +2,7 @@
 pub mod bar;
 pub mod clips;
 pub mod home;
+pub mod mail;
 pub mod menu;
 pub mod quick;
 pub mod settings;
@@ -42,6 +43,7 @@ pub mod topic {
     pub const VIEW: u32 = 1 << 22;
     pub const UPDATE: u32 = 1 << 23;
     pub const PLAYERS: u32 = 1 << 24;
+    pub const MAIL: u32 = 1 << 25;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -57,6 +59,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Update => tr("New version").into(),
         What::Quick(_) => tr("Quick settings").into(),
         What::Weather => tr("Weather").into(),
+        What::Mail => "Gmail".into(),
         What::Windows(id) => st.app_name(id),
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
         What::Settings(_) => tr("Settings").into(),
@@ -82,6 +85,8 @@ pub fn topics(w: &What) -> u32 {
         What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
         What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
         What::Island(I::Totp) | What::Widget(I::Totp) => CLOCK,
+        What::Island(I::Mail) => MAIL | VIEW,
+        What::Mail => MAIL | EDIT | VIEW,
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
@@ -150,6 +155,8 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
+        // Another screen size when the mode changes; messages inside one list repaint in place.
+        What::Mail => (format!("mail{:?}signed{}loaded{}", st.mail.mode, st.mail.signed_in, st.mail.loaded), String::new()),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }
@@ -167,6 +174,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Update => update::size(st, sh, ctx),
         What::Switcher => switcher::size(st, ctx),
         What::Quick(q) => quick::size(st, ctx, *q),
+        What::Mail => mail::size(ctx),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
@@ -192,7 +200,7 @@ pub fn radius(w: &What, h: f32) -> f32 {
         What::Menu(_) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
-        What::Widget(_) | What::Weather | What::Windows(_) => 24.0,
+        What::Widget(_) | What::Weather | What::Windows(_) | What::Mail => 24.0,
         _ => 28.0,
     }
 }
@@ -208,6 +216,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Update => update::draw(ui),
         What::Switcher => switcher::draw(ui),
         What::Quick(q) => quick::draw(ui, *q),
+        What::Mail => mail::draw(ui, w),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
         What::Tip(t) => {
@@ -232,6 +241,7 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Quick(q) => quick::body(ui, *q),
         What::Settings(p) => settings::body(ui, *p),
         What::Update => update::body(ui),
+        What::Mail => mail::body(ui),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
         _ => {}
     }

@@ -169,7 +169,7 @@ impl App {
             }
             Grab::Text(f, slot) => {
                 let (f, slot) = (*f, *slot);
-                self.place_caret(n, slot, f, x, true);
+                self.place_caret(n, slot, f, x, y, true);
             }
             Grab::App(..) => self.drag_app(n, x),
             Grab::Island(i) => {
@@ -389,7 +389,7 @@ impl App {
             }
             (Act::Field(f), Button::Left) => {
                 self.set_field(Some(*f));
-                self.place_caret(n, slot, *f, x, win::held(VK_SHIFT));
+                self.place_caret(n, slot, *f, x, y, win::held(VK_SHIFT));
                 Grab::Text(*f, slot)
             }
             _ => {
@@ -651,6 +651,7 @@ impl App {
         match self.panel()? {
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
+            What::Mail if self.st.mail.signed_in && self.st.mail.mode == MailMode::List => Some(Field::MailSearch),
             _ => None,
         }
     }
@@ -681,15 +682,21 @@ impl App {
         }
         self.dirty |= topic::EDIT;
     }
-    fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, select: bool) {
+    fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, y: f32, select: bool) {
         if self.composing() {
             self.cancel_ime();
         }
-        let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
+        let Some((area, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (rect(r.x + s.rect.x, r.y + s.rect.y, r.w, r.h), q))) else { return };
         let sh = self.gfx.shared.clone();
         let Some(t) = self.st.drafts.get_mut(&f) else { return };
-        let shown = if f == Field::WifiPassword { "•".repeat(t.len()) } else { t.text.clone() };
-        t.place(sh.char_at(&shown, size, 400, x - left), select);
+        if f == Field::MailBody {
+            let line_h = (size * 1.5).round();
+            let index = crate::ui::body_hit(&sh, &t.text, area.w, size, x - area.x, y - area.y, line_h);
+            t.place(index, select);
+        } else {
+            let shown = if matches!(f, Field::WifiPassword | Field::MailClientSecret) { "•".repeat(t.len()) } else { t.text.clone() };
+            t.place(sh.char_at(&shown, size, 400, x - area.x), select);
+        }
         self.dirty |= topic::EDIT;
     }
     /// Typing into a field; `true` when it changed the text.
@@ -707,17 +714,25 @@ impl App {
             VK_A if ctrl => t.select_all(),
             VK_C | VK_X | VK_INSERT if ctrl => {
                 let s = t.selected();
-                // A password is never copied out.
-                if !s.is_empty() && f != Field::WifiPassword {
+                // A password or OAuth secret is never copied out.
+                if !s.is_empty() && !matches!(f, Field::WifiPassword | Field::MailClientSecret) {
                     clipboard::write(host, &clipboard::Clip::Text(s));
                     if k == VK_X {
-                        t.insert("");
+                        if f == Field::MailBody {
+                            t.insert_multiline("", 20_000);
+                        } else {
+                            t.insert("");
+                        }
                     }
                 }
             }
             VK_V if ctrl => {
                 if let Some(clipboard::Clip::Text(s)) = clipboard::read(host) {
-                    t.insert(&s);
+                    if f == Field::MailBody {
+                        t.insert_multiline(&s, 20_000);
+                    } else {
+                        t.insert(&s);
+                    }
                 }
             }
             _ => return false,
@@ -804,8 +819,22 @@ impl App {
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
             VK_ESCAPE => {
+                if self.panel() == Some(&What::Mail)
+                    && matches!(self.st.mail.mode, MailMode::Compose | MailMode::Read)
+                    && !matches!(self.st.field, Some(Field::MailTo | Field::MailSubject | Field::MailBody))
+                {
+                    self.act(Act::MailBack, self.keyboard());
+                    return;
+                }
                 match self.st.field {
-                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips) => {
+                    Some(Field::MailSearch) if !self.st.draft(Field::MailSearch).is_empty() => {
+                        self.st.drafts.insert(Field::MailSearch, TextBox::default());
+                        self.st.mail.query.clear();
+                        self.dirty |= topic::EDIT;
+                        self.act(Act::MailRefresh, self.keyboard());
+                    }
+                    Some(Field::Search | Field::Filter | Field::Clips) if !self.st.draft(self.st.field.unwrap()).is_empty() => {
+                        let f = self.st.field.unwrap();
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
                         self.edited(f);
@@ -814,6 +843,9 @@ impl App {
                         self.set_field(None);
                         self.forget_password();
                         self.dirty |= topic::VIEW;
+                    }
+                    _ if self.panel() == Some(&What::Mail) && matches!(self.st.mail.mode, MailMode::Compose | MailMode::Read) => {
+                        self.act(Act::MailBack, self.keyboard());
                     }
                     _ => self.close(true),
                 }
@@ -838,7 +870,16 @@ impl App {
                         self.act(admin.unwrap_or(h.act), self.keyboard());
                     }
                 } else if let Some(f) = self.st.field {
-                    self.submit(f);
+                    if f == Field::MailBody {
+                        if ctrl {
+                            self.act(Act::MailSend, self.keyboard());
+                        } else {
+                            self.st.drafts.entry(f).or_default().insert_multiline("\n", 20_000);
+                            self.dirty |= topic::EDIT;
+                        }
+                    } else {
+                        self.submit(f);
+                    }
                 } else if let Some(What::Welcome(n)) = self.panel() {
                     let next = if *n < 2 { Act::Open(What::Welcome(n + 1)) } else { Act::Close };
                     self.act(next, self.keyboard());
@@ -853,6 +894,11 @@ impl App {
             _ => {}
         }
         if let (Some(f), None) = (self.st.field, self.focus) {
+            if f == Field::MailBody && matches!(k, VK_UP | VK_DOWN) {
+                self.st.drafts.entry(f).or_default().vertical(k == VK_UP, shift);
+                self.dirty |= topic::EDIT;
+                return;
+            }
             if self.edit_key(f, k, ctrl, shift) {
                 self.edited(f);
             }

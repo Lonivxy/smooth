@@ -13,6 +13,7 @@ use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Sky, Town, Weather};
 use smooth_core::i18n::tr;
 use smooth_core::ics::Event;
+use smooth_core::mail::{MailCode, MailMessage, MailSummary};
 use smooth_core::release::{Note, Release, Version};
 use smooth_core::removal::{Entry, Remove};
 use smooth_core::stash::{Picture, Sort, StashKind};
@@ -214,6 +215,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "menu-language" => What::Menu(Menu::Language),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
         "tip" => What::Tip("Visual Studio Code".into()),
+        "mail" | "mail-read" | "mail-compose" | "mail-setup" | "mail-waiting" | "mail-saved" => {
+            demo_mail(st, name);
+            What::Mail
+        }
         "welcome0" => What::Welcome(0),
         "welcome1" => What::Welcome(1),
         "welcome2" => What::Welcome(2),
@@ -246,6 +251,106 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             _ => return None,
         },
     }])
+}
+
+/// Made-up mail for previews; nothing here comes from a real account.
+fn demo_mail(st: &mut State, name: &str) {
+    let m = &mut st.mail;
+    m.loaded = true;
+    m.email = "ada@example.com".into();
+    m.signed_in = !matches!(name, "mail-setup" | "mail-waiting" | "mail-saved");
+    m.configured = matches!(name, "mail-saved" | "mail-waiting");
+    m.unread = 2;
+    m.items = vec![
+        MailSummary {
+            id: "demo-1".into(),
+            thread_id: "t1".into(),
+            from: "Grace Hopper".into(),
+            email: "grace@example.com".into(),
+            subject: "Notes from the compiler meeting".into(),
+            snippet: "The new diagnostics are much easier to read. I put the timing table and the two open questions in the shared folder for everyone to look at before Friday.".into(),
+            date: os::util::now() - 1800,
+            unread: true,
+        },
+        MailSummary {
+            id: "demo-2".into(),
+            thread_id: "t2".into(),
+            from: "Alan Turing".into(),
+            email: "alan@example.com".into(),
+            subject: "Re: Lunch on Thursday?".into(),
+            snippet: "Thursday works for me. There is a small place near the station that does good soup, unless you would rather stay close to the office.".into(),
+            date: os::util::now() - 5 * 3600,
+            unread: true,
+        },
+        MailSummary {
+            id: "demo-3".into(),
+            thread_id: "t3".into(),
+            from: "Harbour Office".into(),
+            email: "desk@example.com".into(),
+            subject: "Your booking is confirmed".into(),
+            snippet: "Thank you for your booking. Please arrive fifteen minutes before departure and bring both sets of keys and the tide table.".into(),
+            date: os::util::now() - 26 * 3600,
+            unread: false,
+        },
+        MailSummary {
+            id: "demo-4".into(),
+            thread_id: "t4".into(),
+            from: "Library".into(),
+            email: "library@example.com".into(),
+            subject: "Two books are ready to collect".into(),
+            snippet: "The items you reserved have arrived and will be held at the front desk for seven days.".into(),
+            date: os::util::now() - 3 * 86400,
+            unread: false,
+        },
+        MailSummary {
+            id: "demo-5".into(),
+            thread_id: "t5".into(),
+            from: "Weekly Digest".into(),
+            email: "digest@example.com".into(),
+            subject: "Five things worth reading this week".into(),
+            snippet: "A short walk through typography, quiet software, and a map of everything the tide brought in.".into(),
+            date: os::util::now() - 8 * 86400,
+            unread: false,
+        },
+    ];
+    match name {
+        "mail" => {
+            m.codes = vec![MailCode { message_id: "demo-1".into(), from: "Grace Hopper".into(), subject: "Your verification code".into(), code: "482913".into(), date: os::util::now() - 1800 }];
+            st.field = Some(Field::MailSearch);
+        }
+        "mail-read" => {
+            m.mode = MailMode::Read;
+            m.unread = 1;
+            m.items[0].unread = false;
+            m.opened = Some(MailMessage {
+                id: "demo-1".into(),
+                thread_id: "t1".into(),
+                from: "Grace Hopper".into(),
+                from_email: "grace@example.com".into(),
+                to: "Ada Nowak <ada@example.com>".into(),
+                subject: "Notes from the compiler meeting".into(),
+                date: os::util::now() - 1800,
+                body: "Hi Ada,\n\nThe new diagnostics are much easier to read. I put the timing table and the two open questions in the shared folder for everyone to look at before Friday.\n\nThe first question is whether the error should point at the whole line or only the part that went wrong. The second is how much detail belongs in the summary. My own feeling is that a short, calm sentence is better than a long list of guesses.\n\nThanks again for trying the early build.\n\nGrace".into(),
+                message_id: "<demo-1@example.com>".into(),
+            });
+        }
+        "mail-compose" => {
+            m.mode = MailMode::Compose;
+            m.in_reply_to = Some("<demo-1@example.com>".into());
+            st.drafts.insert(Field::MailTo, TextBox::new("grace@example.com"));
+            st.drafts.insert(Field::MailSubject, TextBox::new("Re: Notes from the compiler meeting"));
+            st.drafts.insert(Field::MailBody, TextBox::new("Hi Grace,\n\nThank you for writing this up. I looked through the table and both questions seem like the right ones to settle before Friday.\n\nI would keep the message short and point at the exact place in the line. Maybe we can try a few examples together tomorrow morning?\n\nAda"));
+            st.field = Some(Field::MailBody);
+        }
+        "mail-setup" => {
+            st.drafts.insert(Field::MailClientId, TextBox::new("1234567890-demo.apps.googleusercontent.com"));
+            st.field = Some(Field::MailClientId);
+        }
+        "mail-waiting" => {
+            m.auth_waiting = true;
+        }
+        _ => {}
+    }
 }
 
 /// Somebody has been copying for a while; the pictures are the ones Windows comes with.
@@ -506,7 +611,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
-    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk, Island::ShowDesktop];
+    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Mail, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk, Island::ShowDesktop];
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
@@ -514,6 +619,11 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let day = Date::new(2026, 5, 14);
     (st.now, st.day) = (day.at(16 * 60 + 29), day);
     st.user = "Ada Nowak".into();
+    st.mail.loaded = true;
+    st.mail.signed_in = true;
+    st.mail.email = "ada@example.com".into();
+    st.mail.unread = 2;
+    st.mail.codes = vec![MailCode { message_id: "demo-1".into(), from: "Grace Hopper".into(), subject: "Your verification code".into(), code: "482913".into(), date: st.now - 60 }];
     let picture = match wall {
         Some(f) => os::image::load(f, if accent.is_some() { 4096 } else { 480 }).ok(),
         None => None,

@@ -24,6 +24,12 @@ impl Drop for Handle {
 
 const LIMIT: usize = 8 << 20;
 
+/// A complete HTTPS response, whatever its status code.
+pub struct HttpResponse {
+    pub status: u32,
+    pub body: Vec<u8>,
+}
+
 pub fn get(url: &str) -> Result<String> {
     fetch(url, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
@@ -36,16 +42,25 @@ fn status(code: u32) -> HRESULT {
 }
 
 /// Not more than about `limit` bytes. `so_far` hears how many there are.
-pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+pub fn fetch(url: &str, limit: usize, so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+    let r = request("GET", url, &[], None, limit, so_far)?;
+    if r.status != 200 {
+        return Err(Error::new(status(r.status), format!("HTTP {}", r.status)));
+    }
+    Ok(r.body)
+}
+
+/// Any HTTPS request. The body may be JSON or a form; headers are sent as given. Redirects are
+/// deliberately not followed, so a bearer token never travels to wherever a redirect points.
+pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, limit: usize, mut so_far: impl FnMut(usize)) -> Result<HttpResponse> {
     unsafe {
         let wide: Vec<u16> = url.encode_utf16().collect();
-        // A length of 0 tells WinHTTP to look for a terminating NUL, which wide does not have.
-        if wide.is_empty() {
+        if wide.is_empty() || method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
             return Err(E_INVALIDARG.into());
         }
         let mut u = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, dwUrlPathLength: u32::MAX, ..Default::default() };
         WinHttpCrackUrl(&wide, 0, &mut u)?;
-        // Nothing the shell fetches has a reason to travel unencrypted.
+        // Nothing the shell sends has a reason to travel unencrypted.
         if u.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
             return Err(E_INVALIDARG.into());
         }
@@ -55,29 +70,47 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
         let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-        WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
+        WinHttpSetTimeouts(s.0, 5000, 5000, 8000, 15000)?;
         // No compression: with it, reading fails on some machines, and the documents are small.
         let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
-        let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
-        WinHttpSendRequest(r.0, None, None, 0, 0, 0)?;
+        let verb = HSTRING::from(method);
+        let r = Handle::new(WinHttpOpenRequest(c.0, &verb, &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
+        let mut head = String::new();
+        for (k, v) in headers {
+            if k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
+                return Err(E_INVALIDARG.into());
+            }
+            head.push_str(k);
+            head.push_str(": ");
+            head.push_str(v);
+            head.push_str("\r\n");
+        }
+        let head: Vec<u16> = head.encode_utf16().collect();
+        let head = (!head.is_empty()).then_some(head.as_slice());
+        let (ptr, len) = match body.filter(|b| !b.is_empty()) {
+            Some(b) => (Some(b.as_ptr() as *const c_void), b.len() as u32),
+            None => (None, 0),
+        };
+        WinHttpSendRequest(r.0, head, ptr, len, len, 0)?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
         let (mut code, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut code as *mut _ as _), &mut n, std::ptr::null_mut())?;
-        if code != 200 {
-            return Err(Error::new(status(code), format!("HTTP {code}")));
-        }
         let mut out = vec![];
         let mut b = [0u8; 16384];
         loop {
             let mut n = 0;
             WinHttpReadData(r.0, b.as_mut_ptr() as _, b.len() as u32, &mut n)?;
-            if n == 0 || out.len() > limit {
+            if n == 0 {
                 break;
             }
-            out.extend_from_slice(&b[..n as usize]);
+            let take = (n as usize).min(limit.saturating_sub(out.len()));
+            out.extend_from_slice(&b[..take]);
             so_far(out.len());
+            if out.len() >= limit {
+                break;
+            }
         }
-        Ok(out)
+        Ok(HttpResponse { status: code, body: out })
     }
 }
 
@@ -119,5 +152,20 @@ mod tests {
     fn only_https_is_fetched() {
         assert!(fetch("http://example.com/a", 10, |_| {}).is_err());
         assert!(fetch("", 10, |_| {}).is_err());
+        assert!(request("POST", "http://example.com/a", &[], Some(b"x"), 10, |_| {}).is_err());
+        assert!(request("get", "https://example.com/", &[], None, 10, |_| {}).is_err());
+        assert!(request("GET", "https://example.com/", &[("X-Test", "a\r\nInjected: 1")], None, 10, |_| {}).is_err());
+    }
+
+    #[test]
+    #[ignore = "uses the live network"]
+    fn live_google_accepts_https_post_and_reports_a_bad_client() {
+        let body = b"grant_type=refresh_token&refresh_token=not-a-token&client_id=not-a-client&client_secret=not-a-secret";
+        let r = request("POST", "https://oauth2.googleapis.com/token", &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")], Some(body), 1 << 20, |_| {}).unwrap();
+        assert!(matches!(r.status, 400 | 401), "{}", String::from_utf8_lossy(&r.body));
+        let text = String::from_utf8_lossy(&r.body);
+        assert!(text.contains("invalid_client") || text.contains("invalid_grant") || text.contains("invalid_request"), "{text}");
+        let r = request("GET", "https://gmail.googleapis.com/gmail/v1/users/me/profile", &[("Accept", "application/json")], None, 1 << 20, |_| {}).unwrap();
+        assert_eq!(r.status, 401);
     }
 }

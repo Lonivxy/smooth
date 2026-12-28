@@ -58,6 +58,7 @@ pub fn panel_owner(w: &What) -> Option<Island> {
     match w {
         What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
         What::Quick(_) => Some(Island::Status),
+        What::Mail => Some(Island::Mail),
         _ => None,
     }
 }

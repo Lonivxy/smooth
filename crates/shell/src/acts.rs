@@ -427,6 +427,144 @@ impl App {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
+            Act::MailOpen(id) => {
+                let m = &mut self.st.mail;
+                m.mode = MailMode::Read;
+                m.opened = None;
+                m.loading_msg = true;
+                m.error = None;
+                m.notice = None;
+                m.message_generation = m.message_generation.wrapping_add(1);
+                let generation = m.message_generation;
+                self.set_field(None);
+                self.to.mail.send(crate::mail::Cmd::Open { id, generation });
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
+            Act::MailBack => {
+                let m = &mut self.st.mail;
+                m.error = None;
+                m.notice = None;
+                m.loading_msg = false;
+                m.message_generation = m.message_generation.wrapping_add(1);
+                m.mode = MailMode::List;
+                m.opened = None;
+                if m.signed_in {
+                    self.st.drafts.entry(Field::MailSearch).or_default();
+                    self.set_field(Some(Field::MailSearch));
+                }
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
+            Act::MailCompose => {
+                let m = &mut self.st.mail;
+                m.mode = MailMode::Compose;
+                m.opened = None;
+                m.loading_msg = false;
+                m.sending = false;
+                m.message_generation = m.message_generation.wrapping_add(1);
+                m.error = None;
+                m.notice = None;
+                m.thread_id = None;
+                m.in_reply_to = None;
+                m.references = None;
+                for f in [Field::MailTo, Field::MailSubject, Field::MailBody] {
+                    self.st.drafts.insert(f, TextBox::default());
+                }
+                self.set_field(Some(Field::MailTo));
+                self.dirty |= topic::VIEW | topic::MAIL | topic::EDIT;
+            }
+            Act::MailReply => {
+                let Some(msg) = self.st.mail.opened.clone() else { return };
+                let subject = if msg.subject.to_ascii_lowercase().starts_with("re:") { msg.subject.clone() } else { format!("Re: {}", msg.subject) };
+                let m = &mut self.st.mail;
+                m.mode = MailMode::Compose;
+                m.loading_msg = false;
+                m.sending = false;
+                m.error = None;
+                m.notice = None;
+                m.thread_id = (!msg.thread_id.is_empty()).then(|| msg.thread_id.clone());
+                m.in_reply_to = (!msg.message_id.is_empty()).then(|| msg.message_id.clone());
+                m.references = (!msg.message_id.is_empty()).then(|| msg.message_id.clone());
+                self.st.drafts.insert(Field::MailTo, TextBox::new(&msg.from_email));
+                self.st.drafts.insert(Field::MailSubject, TextBox::new(&subject));
+                self.st.drafts.insert(Field::MailBody, TextBox::default());
+                self.set_field(Some(Field::MailBody));
+                self.dirty |= topic::VIEW | topic::MAIL | topic::EDIT;
+            }
+            Act::MailSend => {
+                if self.st.mail.sending {
+                    return;
+                }
+                let to = self.st.draft(Field::MailTo).trim().to_string();
+                let subject = self.st.draft(Field::MailSubject).trim().to_string();
+                let body = self.st.draft(Field::MailBody).to_string();
+                if to.is_empty() {
+                    self.st.mail.failure("Add a recipient first.".into());
+                } else if subject.is_empty() {
+                    self.st.mail.failure("Add a subject first.".into());
+                } else if body.trim().is_empty() {
+                    self.st.mail.failure("Write something first.".into());
+                } else {
+                    let m = &mut self.st.mail;
+                    m.sending = true;
+                    m.error = None;
+                    m.notice = None;
+                    let cmd = crate::mail::Cmd::Send { to, subject, body, thread_id: m.thread_id.clone(), in_reply_to: m.in_reply_to.clone(), references: m.references.clone() };
+                    self.to.mail.send(cmd);
+                }
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
+            Act::MailRefresh => {
+                if self.st.mail.signed_in {
+                    self.st.mail.loading_list = true;
+                    self.st.mail.error = None;
+                    self.st.mail.notice = None;
+                    let generation = self.st.mail.generation.wrapping_add(1);
+                    self.st.mail.generation = generation;
+                    let query = self.st.mail.query.clone();
+                    self.to.mail.send(crate::mail::Cmd::Inbox { generation, query });
+                }
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
+            Act::MailSignIn => {
+                let client_id = self.st.draft(Field::MailClientId).trim().to_string();
+                let client_secret = self.st.draft(Field::MailClientSecret).trim().to_string();
+                let m = &mut self.st.mail;
+                m.auth_waiting = true;
+                m.error = None;
+                m.notice = None;
+                self.to.mail.send(crate::mail::Cmd::SignIn { client_id, client_secret });
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
+            Act::MailCancelAuth => {
+                self.to.mail.cancel_auth();
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
+            Act::MailLogout => {
+                self.st.mail.auth_waiting = false;
+                self.st.mail.error = None;
+                self.st.mail.loading_list = false;
+                self.st.mail.loading_msg = false;
+                self.st.mail.sending = false;
+                self.to.mail.send(crate::mail::Cmd::Logout);
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
+            Act::MailForget => {
+                self.st.drafts.insert(Field::MailClientId, TextBox::default());
+                self.st.drafts.insert(Field::MailClientSecret, TextBox::default());
+                self.st.mail.error = None;
+                self.st.mail.notice = None;
+                self.to.mail.send(crate::mail::Cmd::Forget);
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
+            Act::MailCopy(code) => {
+                if self.copy(&code) {
+                    let m = &mut self.st.mail;
+                    m.copied = Some(code.clone());
+                    m.error = None;
+                    m.notice = Some(format!("Code {code} copied"));
+                }
+                self.dirty |= topic::VIEW | topic::MAIL;
+            }
             Act::Quit => self.quit(),
             Act::RestartExplorer => util::thread("explorer", || {
                 let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
@@ -550,6 +688,15 @@ impl App {
         };
         match f {
             Field::Search | Field::Filter | Field::Clips => {}
+            Field::MailSearch => {
+                self.st.mail.query = text;
+                self.act(Act::MailRefresh, self.keyboard());
+            }
+            Field::MailTo => self.set_field(Some(Field::MailSubject)),
+            Field::MailSubject => self.set_field(Some(Field::MailBody)),
+            Field::MailBody => self.act(Act::MailSend, self.keyboard()),
+            Field::MailClientId => self.set_field(Some(Field::MailClientSecret)),
+            Field::MailClientSecret => self.act(Act::MailSignIn, self.keyboard()),
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 // On another day's page a day has to be named only to mean a different one.

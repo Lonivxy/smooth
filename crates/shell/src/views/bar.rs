@@ -106,6 +106,18 @@ fn detail(st: &State, i: Island) -> String {
             0 => st.totp_note.clone().unwrap_or_else(|| tr("Add accounts in totp.json").to_string()),
             n => plural(n as u64, "account", "accounts"),
         },
+        Island::Mail => {
+            if let Some(c) = st.mail.codes.first() {
+                format!("verification code {}", c.code)
+            } else {
+                match st.mail.unread {
+                    0 if st.mail.signed_in => "no unread mail".into(),
+                    0 => "not connected".into(),
+                    1 => "1 unread message".into(),
+                    n => format!("{n} unread messages"),
+                }
+            }
+        }
         _ => String::new(),
     }
 }
@@ -145,6 +157,8 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Wallpaper => w("Wallpaper"),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
         Island::Totp => w("2FA codes"),
+        // The label stays short; `detail` says whether there is a code or unread mail.
+        Island::Mail => Some(("Gmail".to_string(), Act::Toggle(What::Mail))),
         Island::Status | Island::Apps | Island::Tray => None,
     }
 }
@@ -446,9 +460,41 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             return;
         }
         Island::Totp => totp(f, st),
+        Island::Mail => mail(f, st),
         _ => {}
     }
     f.gap(14.0);
+}
+
+/// Gmail on the bar. A verification code comes first: it is shown in full and one click copies
+/// it. Otherwise it is an envelope and how many unread messages wait; the whole island opens Gmail.
+fn mail(f: &mut Flow, st: &State) {
+    let c = f.c;
+    f.gap(10.0);
+    if let Some(item) = st.mail.codes.first() {
+        f.icon(g::MAIL, 15.0, c.accent);
+        f.gap(7.0);
+        let from = f.x;
+        f.sized(&item.code, "000000", 13.0, 600, c.text);
+        f.gap(6.0);
+        let copied = st.mail.copied.as_deref() == Some(item.code.as_str());
+        f.icon(if copied { g::CHECK } else { g::COPY }, 12.0, if copied { c.good } else { c.dim });
+        let r = rect(from, 4.0, f.x - from + 5.0, f.h - 8.0);
+        if let Some(ui) = &mut f.ui {
+            let s = ui.spot(r, &format!("Copy verification code {}", item.code), 14.0, Act::MailCopy(item.code.clone()));
+            s.detail = if copied { "Copied".into() } else { format!("from {}", item.from) };
+        }
+        return;
+    }
+    if st.mail.unread > 0 {
+        f.icon(g::MAIL, 15.0, c.accent);
+        f.gap(7.0);
+        f.sized(&st.mail.unread.min(999).to_string(), "999", 13.0, 600, c.text);
+    } else {
+        f.icon(g::MAIL, 15.0, if st.mail.signed_in { c.dim } else { c.faint });
+        f.gap(7.0);
+        f.text(if st.mail.signed_in { "Mail" } else { "Gmail" }, 12.5, 400, c.dim);
+    }
 }
 
 /// The current 2FA codes, one click away from the clipboard.

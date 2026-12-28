@@ -119,6 +119,58 @@ impl TextBox {
         let clean: String = clean.chars().take(MOST.saturating_sub(self.len() - (b - a))).collect();
         self.replace(a, b, &clean);
     }
+    /// Like `insert`, but keeps line breaks. For the body of a mail.
+    pub fn insert_multiline(&mut self, s: &str, most: usize) {
+        let clean: String = s.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ").chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+        let (a, b) = self.selection();
+        let room = most.saturating_sub(self.len() - (b - a));
+        let clean: String = clean.chars().take(room).collect();
+        let tail: String = self.text.chars().skip(b).collect();
+        self.text = self.before(a) + &clean + &tail;
+        self.caret = a + clean.chars().count();
+        self.anchor = self.caret;
+        self.preedit = None;
+    }
+    /// Moves the caret one line up or down, keeping the column where possible.
+    pub fn vertical(&mut self, up: bool, shift: bool) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let (mut start, mut col) = (0usize, 0usize);
+        for (i, c) in chars.iter().take(self.caret).enumerate() {
+            if *c == '\n' {
+                start = i + 1;
+                col = 0;
+            } else {
+                col = i + 1 - start;
+            }
+        }
+        let mut target = if up {
+            if start == 0 {
+                0
+            } else {
+                let prev_end = start - 1;
+                let prev_start = chars[..prev_end].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+                (prev_start + col).min(prev_end)
+            }
+        } else {
+            let line_end = chars[self.caret..].iter().position(|c| *c == '\n').map_or(chars.len(), |i| self.caret + i);
+            let next_start = line_end + 1;
+            if next_start >= chars.len() && line_end >= chars.len() {
+                chars.len()
+            } else {
+                let next_end = chars[next_start..].iter().position(|c| *c == '\n').map_or(chars.len(), |i| next_start + i);
+                (next_start + col).min(next_end)
+            }
+        };
+        if target > chars.len() {
+            target = chars.len();
+        }
+        if shift {
+            self.caret = target;
+        } else {
+            self.caret = target;
+            self.anchor = target;
+        }
+    }
     fn to(&self, m: Move) -> usize {
         let c: Vec<char> = self.text.chars().collect();
         let mut i = self.caret;

@@ -71,6 +71,7 @@ pub enum Tick {
     Github,
     Limits,
     Agents,
+    Mail,
     /// Is there a new version?
     Update,
     /// What an update has left behind can go.
@@ -131,6 +132,7 @@ pub struct Services {
     pub stats: Sender<StatsAsk>,
     pub clips: Sender<()>,
     pub loader: Loader,
+    pub mail: crate::mail::MailService,
 }
 impl Services {
     pub fn notes(&self, c: notify::Cmd) {
@@ -274,7 +276,9 @@ impl App {
             stats: jobs::stats(&link),
             clips: jobs::clips(&link),
             loader: Loader::new(&link),
+            mail: crate::mail::start(&link),
         };
+        to.mail.send(crate::mail::Cmd::Check);
         let mut a = App {
             gfx,
             st,
@@ -695,6 +699,12 @@ impl App {
             Tick::Agents => {
                 (self.agents_at, self.st.agents) = (None, None);
                 self.dirty |= topic::APPS | topic::PILL;
+            }
+            Tick::Mail => {
+                if self.st.mail.signed_in {
+                    self.mail_inbox(false);
+                    self.after(Tick::Mail, 45_000);
+                }
             }
             Tick::Update => {
                 if self.st.cfg.general.updates && !self.st.update.busy() {
@@ -1175,7 +1185,193 @@ impl App {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
             Msg::Picked(p) => self.picked(p),
+            Msg::Mail(e) => self.mail_event(e),
         }
+    }
+
+    fn mail_inbox(&mut self, loading: bool) {
+        let m = &mut self.st.mail;
+        m.generation = m.generation.wrapping_add(1);
+        if loading {
+            m.loading_list = true;
+            m.error = None;
+        }
+        let (generation, query) = (m.generation, m.query.clone());
+        self.to.mail.send(crate::mail::Cmd::Inbox { generation, query });
+    }
+
+    fn mail_event(&mut self, e: crate::mail::MailEvent) {
+        use crate::mail::{Cmd, MailEvent};
+        use crate::state::MailMode;
+        use smooth_core::edit::TextBox;
+        let mut after_status = None;
+        let mut focus_after = None;
+        match e {
+            MailEvent::Status { configured, signed_in, email } => {
+                let m = &mut self.st.mail;
+                let was = m.signed_in;
+                m.loaded = true;
+                m.configured = configured;
+                if signed_in {
+                    m.signed_in = true;
+                    if !email.is_empty() {
+                        m.email = email;
+                    }
+                    if !was {
+                        m.error = None;
+                        m.notice = Some("Connected to Gmail".into());
+                    }
+                    after_status = Some(true);
+                } else {
+                    if was {
+                        m.error = Some("Google sign-in expired. Sign in again.".into());
+                    }
+                    m.signed_in = false;
+                    if was || m.email.is_empty() {
+                        m.loaded = true;
+                        m.email.clear();
+                        m.unread = 0;
+                        m.items.clear();
+                        m.opened = None;
+                        m.mode = MailMode::List;
+                        m.loading_list = false;
+                        m.loading_msg = false;
+                        m.sending = false;
+                        m.generation = m.generation.wrapping_add(1);
+                    }
+                    m.auth_waiting = false;
+                }
+            }
+            MailEvent::AuthOpened => {
+                self.st.mail.loaded = true;
+                self.st.mail.auth_waiting = true;
+                self.st.mail.error = None;
+                self.st.mail.notice = None;
+                self.after(Tick::Mail, 1000);
+            }
+            MailEvent::AuthSignedIn(email) => {
+                let m = &mut self.st.mail;
+                m.loaded = true;
+                m.configured = true;
+                m.signed_in = true;
+                m.email = email;
+                m.auth_waiting = false;
+                m.error = None;
+                m.notice = Some("Connected to Gmail".into());
+                m.mode = MailMode::List;
+                m.loading_list = true;
+                m.codes.clear();
+                m.codes_ready = false;
+                m.copied = None;
+                self.st.drafts.insert(Field::MailClientSecret, TextBox::default());
+                focus_after = Some(Field::MailSearch);
+                after_status = Some(true);
+            }
+            MailEvent::AuthFailed(message) => {
+                self.st.mail.auth_waiting = false;
+                self.st.mail.failure(message);
+            }
+            MailEvent::AuthCancelled => {
+                self.st.mail.auth_waiting = false;
+                self.st.mail.error = None;
+                self.st.mail.notice = Some("Sign-in cancelled".into());
+            }
+            MailEvent::Inbox { generation, items, unread, codes, error } => {
+                let mut fresh: Vec<smooth_core::mail::MailCode> = vec![];
+                {
+                    let m = &mut self.st.mail;
+                    if let Some(err) = error {
+                        if generation == m.generation {
+                            m.loading_list = false;
+                            m.failure(err);
+                        }
+                    } else {
+                        m.unread = unread;
+                        if generation == m.generation {
+                            m.loading_list = false;
+                            m.items = items;
+                            m.error = None;
+                            if m.codes_ready {
+                                for c in &codes {
+                                    if !m.codes.iter().any(|old| old.message_id == c.message_id && old.code == c.code) {
+                                        fresh.push(c.clone());
+                                    }
+                                }
+                            }
+                            m.codes = codes;
+                            m.codes_ready = true;
+                        }
+                    }
+                }
+                if let Some(c) = fresh.first().filter(|_| !self.quiet() && !self.game) {
+                    let body = format!("{} · Click the code on the bar to copy", c.code);
+                    self.say("Gmail verification code", &body);
+                }
+            }
+            MailEvent::Message { generation, message, error } => {
+                let m = &mut self.st.mail;
+                if generation != m.message_generation {
+                    self.dirty |= topic::VIEW | topic::MAIL;
+                    return;
+                }
+                m.loading_msg = false;
+                match (message, error) {
+                    (Some(msg), _) => {
+                        if let Some(row) = m.items.iter_mut().find(|x| x.id == msg.id) {
+                            if row.unread {
+                                row.unread = false;
+                                m.unread = m.unread.saturating_sub(1);
+                            }
+                        }
+                        m.opened = Some(*msg);
+                        m.mode = MailMode::Read;
+                        m.error = None;
+                        m.notice = None;
+                        self.set_field(None);
+                    }
+                    (None, err) => m.failure(err.unwrap_or_else(|| "That message could not be opened.".into())),
+                }
+            }
+            MailEvent::Sent { error } => {
+                let m = &mut self.st.mail;
+                m.sending = false;
+                if let Some(err) = error {
+                    m.failure(err);
+                } else {
+                    m.error = None;
+                    m.notice = Some("Message sent".into());
+                    m.mode = MailMode::List;
+                    m.opened = None;
+                    for f in [Field::MailTo, Field::MailSubject, Field::MailBody] {
+                        self.st.drafts.insert(f, TextBox::default());
+                    }
+                    self.set_field(None);
+                    focus_after = Some(Field::MailSearch);
+                    after_status = Some(true);
+                }
+            }
+            MailEvent::LoggedOut => {
+                let was_configured = self.st.mail.configured;
+                self.st.mail.clear_messages();
+                self.st.mail.configured = was_configured;
+                self.st.mail.notice = Some("Signed out of Gmail".into());
+                self.st.drafts.insert(Field::MailClientSecret, TextBox::default());
+                self.st.drafts.insert(Field::MailClientId, TextBox::default());
+                self.set_field(None);
+                self.to.mail.send(Cmd::Check);
+            }
+        }
+        if let Some(f) = focus_after {
+            if self.panel() == Some(&What::Mail) {
+                self.st.drafts.entry(f).or_default();
+                self.set_field(Some(f));
+            }
+        }
+        if after_status.is_some() {
+            self.mail_inbox(true);
+            self.later(Tick::Mail, 45_000);
+        }
+        self.dirty |= topic::VIEW | topic::MAIL;
     }
 
     // The desktop around.
@@ -1633,6 +1829,7 @@ impl App {
         });
         let island = match &what {
             What::Widget(i) => *i,
+            What::Mail => Island::Mail,
             What::Weather | What::Quick(_) => Island::Status,
             What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
             What::Windows(_) => Island::Apps,
@@ -1731,6 +1928,25 @@ impl App {
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
+            What::Mail => {
+                self.st.mail.error = None;
+                self.st.mail.notice = None;
+                if self.st.mail.signed_in {
+                    match self.st.mail.mode {
+                        MailMode::List => {
+                            self.st.drafts.entry(Field::MailSearch).or_default();
+                            self.set_field(Some(Field::MailSearch));
+                        }
+                        MailMode::Read => self.set_field(None),
+                        MailMode::Compose => self.set_field(None),
+                    }
+                } else {
+                    self.set_field(None);
+                    if self.st.mail.loaded && !self.st.mail.configured {
+                        self.set_field(Some(Field::MailClientId));
+                    }
+                }
+            }
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
                 self.screen_time();

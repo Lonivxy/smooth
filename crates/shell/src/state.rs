@@ -7,6 +7,7 @@ use smooth_core::date::{minutes, Date};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::ics::Event;
+use smooth_core::mail::{MailCode, MailMessage, MailSummary};
 use smooth_core::release::{Release, Version};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
@@ -37,6 +38,8 @@ pub enum What {
     Switcher,
     Quick(Quick),
     Widget(Island),
+    /// Gmail: list, one message, or a new one.
+    Mail,
     Weather,
     /// The windows of one app.
     Windows(String),
@@ -117,6 +120,79 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    MailSearch,
+    MailTo,
+    MailSubject,
+    MailBody,
+    MailClientId,
+    MailClientSecret,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MailMode {
+    #[default]
+    List,
+    Read,
+    Compose,
+}
+
+/// What the Gmail panel knows and shows. No tokens or client secrets live here.
+#[derive(Clone, Debug, Default)]
+pub struct MailState {
+    /// The vault has been looked at at least once.
+    pub loaded: bool,
+    /// An OAuth desktop client is saved.
+    pub configured: bool,
+    pub signed_in: bool,
+    pub email: String,
+    pub unread: u32,
+    pub items: Vec<MailSummary>,
+    /// Verification codes in recent unread mail, newest message first.
+    pub codes: Vec<MailCode>,
+    /// The first inbox answer has set the baseline, so only later arrivals are announced.
+    pub codes_ready: bool,
+    /// The code copied last, to show "Copied" beside it.
+    pub copied: Option<String>,
+    pub mode: MailMode,
+    pub opened: Option<MailMessage>,
+    pub loading_list: bool,
+    pub loading_msg: bool,
+    pub sending: bool,
+    pub auth_waiting: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    /// The list request whose answer is still wanted.
+    pub generation: u64,
+    /// The message request whose answer is still wanted.
+    pub message_generation: u64,
+    pub query: String,
+    pub thread_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+}
+impl MailState {
+    pub fn failure(&mut self, text: String) {
+        self.error = Some(text);
+        self.notice = None;
+    }
+    pub fn clear_messages(&mut self) {
+        self.loaded = true;
+        self.signed_in = false;
+        self.email.clear();
+        self.unread = 0;
+        self.items.clear();
+        self.codes.clear();
+        self.codes_ready = false;
+        self.copied = None;
+        self.opened = None;
+        self.mode = MailMode::List;
+        self.loading_list = false;
+        self.loading_msg = false;
+        self.sending = false;
+        self.auth_waiting = false;
+        self.generation += 1;
+        self.message_generation += 1;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -237,6 +313,18 @@ pub enum Act {
     ColorPicker,
     Quit,
     RestartExplorer,
+    MailOpen(String),
+    MailBack,
+    MailCompose,
+    MailReply,
+    MailSend,
+    MailRefresh,
+    MailLogout,
+    MailSignIn,
+    MailCancelAuth,
+    MailForget,
+    /// Copy a verification code found in a message, without leaving what is open.
+    MailCopy(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -410,6 +498,7 @@ pub struct State {
     pub totp_at: usize,
     pub totp_note: Option<String>,
     pub totp_stamp: Option<SystemTime>,
+    pub mail: MailState,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
@@ -500,6 +589,7 @@ impl State {
             totp_at: 0,
             totp_note: None,
             totp_stamp: None,
+            mail: MailState::default(),
             shot: None,
             volume_until: None,
             tray: vec![],
