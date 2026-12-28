@@ -11,6 +11,7 @@ use smooth_core::{rect, Rect};
 
 const PAD: f32 = 18.0;
 const TOP: f32 = 44.0;
+const CAT: f32 = 34.0;
 const LIST: f32 = 440.0;
 const ROW: f32 = 56.0;
 const HEAD: f32 = 28.0;
@@ -21,32 +22,29 @@ const CELL: f32 = 138.0;
 pub const PAGE: usize = 6;
 
 pub fn size(ctx: Ctx) -> (f32, f32) {
-    (800.0f32.min(ctx.w - 24.0), (PAD + TOP + 12.0 + LIST + 12.0 + 20.0 + PAD).min(ctx.h - 24.0))
+    (800.0f32.min(ctx.w - 24.0), (PAD + TOP + 10.0 + CAT + 12.0 + LIST + 12.0 + 20.0 + PAD).min(ctx.h - 24.0))
 }
 fn grid(st: &State) -> bool {
-    st.sort == Sort::Pictures
+    matches!(st.sort, Sort::Pictures | Sort::Screenshots)
 }
 
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
     let mut top = a.cut_top(TOP);
-    let sorts: Vec<_> = Sort::ALL.iter().map(|s| (sort_name(*s).to_string(), *s == st.sort, Act::Sort(*s))).collect();
-    let w: f32 = sorts.iter().map(|s| ui.p.measure(&s.0, 12.5, 600) + 26.0).fold(0.0, f32::max) * sorts.len() as f32;
-    ui.segments(top.cut_right(w.min(top.w * 0.55)), &sorts);
-    top.cut_right(10.0);
-    // What is kept for good stays, so there has to be something else to clear.
-    if st.clips.iter().any(|id| st.stash.get(*id).is_some_and(|i| !i.pinned)) {
-        let b = top.cut_left(TOP);
+    // One click clears everything that is not pinned, whatever category is on show.
+    if st.stash.items.iter().any(|i| !i.pinned) {
+        let b = top.cut_left(154.0);
         top.cut_left(10.0);
-        // The shape of the field it stands next to.
-        ui.p.fill(b, 14.0, c.well);
-        ui.p.icon(g::DELETE, b, 16.0, c.dim);
-        let clear = tr("Clear everything");
-        // Without words on it, it says them when pointed at.
-        ui.spot(b, clear, 14.0, Act::StashClear).tip = Some(clear.to_string());
+        let btn = ui.button(b.inset(0.0, 3.0), Some(g::DELETE), tr("Clear everything"), Kind::Normal, Act::StashClear);
+        if st.stash.items.iter().any(|i| i.pinned) {
+            btn.tip = Some("Pinned items stay".into());
+        }
     }
     ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
+    a.cut_top(10.0);
+    let sorts: Vec<_> = Sort::ALL.iter().map(|s| (sort_name(*s).to_string(), *s == st.sort, Act::Sort(*s))).collect();
+    ui.segments(a.cut_top(CAT), &sorts);
     a.cut_top(12.0);
 
     let mut foot = a.cut_bottom(20.0);
@@ -89,10 +87,15 @@ pub fn draw(ui: &mut Ui) {
 
 fn sort_name(s: Sort) -> &'static str {
     match s {
-        Sort::All => tr("All"),
-        Sort::Pictures => tr("Pictures"),
-        Sort::Texts => tr("Texts"),
-        Sort::Files => tr("Files"),
+        Sort::All => "All",
+        Sort::Emails => "Emails",
+        Sort::Phones => "Phones",
+        Sort::Links => "Links",
+        Sort::Files => "Files",
+        Sort::Screenshots => "Screenshots",
+        Sort::Pictures => "Pictures",
+        Sort::Texts => "Texts",
+        Sort::Codes => "Codes",
     }
 }
 /// How many of those in the list are kept for good; they come first.

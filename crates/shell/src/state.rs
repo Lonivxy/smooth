@@ -103,6 +103,18 @@ pub enum Tab {
     Notes,
 }
 
+/// Which notifications Home shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoticeFilter {
+    #[default]
+    All,
+    Mail,
+    System,
+}
+impl NoticeFilter {
+    pub const ALL: [NoticeFilter; 3] = [NoticeFilter::All, NoticeFilter::Mail, NoticeFilter::System];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
     Search,
@@ -343,6 +355,10 @@ pub enum Act {
     MailNoticeOpen(String),
     /// Dismiss one Gmail notice.
     MailNoticeDismiss(String),
+    /// Show all notifications, only Gmail, or only Windows notifications.
+    NoticeFilter(NoticeFilter),
+    /// Clear only the category currently shown in Home → Notifications.
+    NoticeClearShown,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -509,6 +525,8 @@ pub struct State {
     pub notes: Vec<os::notify::Note>,
     /// Gmail new-mail notices, mixed into the Notifications tab and kept until dismissed or cleared.
     pub mail_notices: Vec<MailNotice>,
+    /// Which notifications the Home tab shows: all, Gmail, or Windows apps.
+    pub notice_filter: NoticeFilter,
     pub notes_denied: bool,
     pub toast: Option<Toast>,
     /// The threads of T3 Code, once they are known.
@@ -605,6 +623,7 @@ impl State {
             top: vec![],
             notes: vec![],
             mail_notices: vec![],
+            notice_filter: NoticeFilter::All,
             notes_denied: false,
             toast: None,
             code: None,

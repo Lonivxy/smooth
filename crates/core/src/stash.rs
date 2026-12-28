@@ -62,12 +62,79 @@ pub struct StashItem {
 pub enum Sort {
     #[default]
     All,
+    Emails,
+    Phones,
+    Links,
+    Files,
+    Screenshots,
     Pictures,
     Texts,
-    Files,
+    Codes,
 }
 impl Sort {
-    pub const ALL: [Sort; 4] = [Sort::All, Sort::Pictures, Sort::Texts, Sort::Files];
+    pub const ALL: [Sort; 9] = [Sort::All, Sort::Emails, Sort::Phones, Sort::Links, Sort::Files, Sort::Screenshots, Sort::Pictures, Sort::Texts, Sort::Codes];
+}
+
+/// Whether a copied text contains an email address. Works on ASCII address syntax inside any text.
+pub fn has_email(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (at, _) in text.match_indices('@') {
+        let mut left = at;
+        while left > 0 && matches!(bytes[left - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'%' | b'+' | b'-') {
+            left -= 1;
+        }
+        let mut right = at + 1;
+        while right < bytes.len() && matches!(bytes[right], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-') {
+            right += 1;
+        }
+        let (local, domain) = (&text[left..at], &text[at + 1..right]);
+        let local_ok = !local.is_empty()
+            && local.len() <= 64
+            && !local.starts_with('.')
+            && !local.ends_with('.')
+            && !local.contains("..")
+            && local.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'));
+        let parts: Vec<&str> = domain.split('.').collect();
+        let domain_ok = parts.len() >= 2
+            && parts.iter().all(|p| !p.is_empty() && p.len() <= 63 && !p.starts_with('-') && !p.ends_with('-') && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            && parts.last().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
+        if local_ok && domain_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a copied text is only a phone number: 7 to 15 digits with spaces, dashes, dots,
+/// parentheses and an optional leading plus.
+pub fn is_phone(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 40 {
+        return false;
+    }
+    // A date like 2026-12-28 is not a phone number, even though it is only digits and dashes.
+    let date = t.split('-').collect::<Vec<_>>();
+    if date.len() == 3 && date[0].len() == 4 && date[1].len() == 2 && date[2].len() == 2 && date.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let mut digits = 0usize;
+    let mut plus = 0usize;
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else if c == '+' {
+            if plus > 0 || digits > 0 {
+                return false;
+            }
+            plus += 1;
+        } else if matches!(c, ' ' | '-' | '(' | ')' | '.' | '\u{00a0}') {
+            // Common grouping punctuation.
+        } else {
+            return false;
+        }
+    }
+    (7..=15).contains(&digits)
 }
 
 impl StashItem {
@@ -108,9 +175,14 @@ impl StashItem {
     pub fn is(&self, s: Sort) -> bool {
         match s {
             Sort::All => true,
-            Sort::Pictures => self.face().is_some(),
-            Sort::Texts => matches!(self.kind, StashKind::Text(_) | StashKind::Code { .. }),
+            Sort::Emails => matches!(&self.kind, StashKind::Text(t) if has_email(t)),
+            Sort::Phones => matches!(&self.kind, StashKind::Text(t) if !has_email(t) && is_phone(t)),
+            Sort::Links => self.link().is_some(),
             Sort::Files => matches!(self.kind, StashKind::Files(_)),
+            Sort::Screenshots => self.shot(),
+            Sort::Pictures => self.face().is_some() && !self.shot(),
+            Sort::Texts => matches!(&self.kind, StashKind::Text(t) if !has_email(t) && !is_phone(t) && self.link().is_none()),
+            Sort::Codes => matches!(self.kind, StashKind::Code { .. }),
         }
     }
     /// What a search looks through.
@@ -130,6 +202,12 @@ impl StashItem {
         }
         if self.link().is_some() {
             t += "\nlink";
+        }
+        if matches!(&self.kind, StashKind::Text(t) if has_email(t)) {
+            t += "\nemail";
+        }
+        if matches!(&self.kind, StashKind::Text(t) if !has_email(t) && is_phone(t)) {
+            t += "\nphone";
         }
         t.chars().map(fold).collect()
     }
@@ -363,9 +441,26 @@ mod tests {
         assert_eq!(s.find("picture", Sort::All), [4, 3, 2]);
         assert_eq!(s.find("plan", Sort::All), [5, 4]);
         assert_eq!(s.find("plan", Sort::Files), [4]);
-        assert_eq!(s.find("", Sort::Pictures), [4, 3, 2]);
-        assert_eq!(s.find("", Sort::Texts), [1, 5]);
+        assert_eq!(s.find("", Sort::Screenshots), [2]);
+        assert_eq!(s.find("", Sort::Pictures), [4, 3], "screenshots are kept apart from other pictures");
+        assert_eq!(s.find("", Sort::Links), [5]);
+        assert_eq!(s.find("", Sort::Texts), [1]);
+        assert_eq!(s.find("", Sort::Files), [4]);
         assert!(s.find("plan nothing", Sort::All).is_empty());
+        // Email addresses, phone numbers and codes each get their own category too.
+        s.push(text("  Mail.Me+tag@Example.com  "), 6, None);
+        s.push(text("+86 138-0013-8000"), 7, None);
+        s.push(text("Order 2026-12-28 total 123,456"), 8, None);
+        s.push(StashKind::Code { code: "482913".into(), from: "Messages".into() }, 9, None);
+        assert_eq!(s.find("", Sort::Emails), [6]);
+        assert_eq!(s.find("", Sort::Phones), [7]);
+        assert_eq!(s.find("email", Sort::All), [6]);
+        assert_eq!(s.find("phone", Sort::All), [7]);
+        assert_eq!(s.find("", Sort::Codes), [9]);
+        assert!(s.find("", Sort::Texts).contains(&1) && !s.find("", Sort::Texts).contains(&6) && !s.find("", Sort::Texts).contains(&7));
+        assert!(!has_email("not-an-email@") && !has_email("@example.com") && !has_email("a@b") && has_email("a.b+c@sub.example.co.uk"));
+        assert!(is_phone("(555) 123-4567") && is_phone("138 0013 8000") && is_phone("+44 20 7946 0958"));
+        assert!(!is_phone("123456") && !is_phone("482913") && !is_phone("order 123456789") && !is_phone("2026-12-28") && !is_phone("1234567890123456"));
     }
     #[test]
     fn knows_what_it_is() {

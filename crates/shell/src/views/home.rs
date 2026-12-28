@@ -11,6 +11,17 @@ use smooth_core::{rect, Rect};
 const W: f32 = 456.0;
 const PAD: f32 = 18.0;
 const LIST: f32 = 186.0;
+/// Notifications get a category row and a fixed clear bar, so two full rows fit without a
+/// half-clipped third one showing.
+const NOTES_LIST: f32 = 202.0;
+
+fn list_height(st: &State) -> f32 {
+    if tab(st) == Some(Tab::Notes) {
+        NOTES_LIST
+    } else {
+        LIST
+    }
+}
 
 fn tabs(st: &State) -> Vec<Tab> {
     let h = &st.cfg.home;
@@ -48,7 +59,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         y += 52.0 + 10.0;
     }
     if tab(st).is_some() {
-        y += 36.0 + 10.0 + LIST + 10.0;
+        y += 36.0 + 10.0 + list_height(st) + 10.0;
     }
     if h.calendar {
         y += 34.0 + 22.0 + weeks(st) as f32 * 40.0 + 8.0 + agenda_height(st) + 8.0 + 40.0 + PAD - 4.0;
@@ -100,26 +111,53 @@ pub fn draw(ui: &mut Ui) {
             .collect();
         ui.segments(a.cut_top(36.0), &items);
         a.cut_top(10.0);
-        let mut list = a.cut_top(LIST);
+        let mut list = a.cut_top(list_height(st));
         a.cut_top(10.0);
         if on == Tab::Todo {
             ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);
             list.cut_bottom(6.0);
         }
+        if on == Tab::Notes {
+            let cats: Vec<_> = NoticeFilter::ALL
+                .iter()
+                .map(|f| {
+                    let name = match f {
+                        NoticeFilter::All => "All",
+                        NoticeFilter::Mail => "Gmail",
+                        NoticeFilter::System => "Windows",
+                    };
+                    (name.to_string(), st.notice_filter == *f, Act::NoticeFilter(*f))
+                })
+                .collect();
+            ui.segments(list.cut_top(32.0), &cats);
+            list.cut_top(8.0);
+        }
         let rows = rows(st, on);
+        // One-click clearing stays visible at the foot of Notifications, not at the end of a scroll.
+        if on == Tab::Notes && rows > 0 {
+            let bar = list.cut_bottom(30.0);
+            list.cut_bottom(8.0);
+            if st.notice_filter == NoticeFilter::All {
+                ui.button(bar.center(170.0, 28.0), Some(g::DELETE), tr("Clear everything"), Kind::Quiet, Act::NotesClear);
+            } else if let [shown, all] = bar.center(bar.w.min(340.0), 28.0).columns(2, 8.0)[..] {
+                ui.button(shown, Some(g::DELETE), "Clear shown", Kind::Quiet, Act::NoticeClearShown);
+                ui.button(all, Some(g::DELETE), tr("Clear everything"), Kind::Quiet, Act::NotesClear);
+            }
+        }
         if rows == 0 {
             match on {
                 Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
                 Tab::Todo => ui.empty(list, g::TODO, tr("All done"), tr("Write down what you must not forget")),
-                Tab::Notes if st.notes_denied => {
+                Tab::Notes if st.notes_denied && st.notice_filter != NoticeFilter::Mail => {
                     ui.empty(rect(list.x, list.y, list.w, list.h - 40.0), g::BELL, tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"));
                     let b = rect(list.cx() - 80.0, list.bottom() - 44.0, 160.0, 32.0);
                     ui.button(b, None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-notifications".into()));
                 }
+                Tab::Notes if st.notice_filter == NoticeFilter::Mail => ui.empty(list, g::MAIL, "No Gmail notifications", "New mail will appear here"),
                 Tab::Notes => ui.empty(list, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
             }
         } else {
-            let extra = if on == Tab::Todo { 0.0 } else { 34.0 };
+            let extra = if on == Tab::Todo || on == Tab::Notes { 0.0 } else { 34.0 };
             ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
         }
     }
@@ -259,9 +297,15 @@ enum NoticeRow {
     Mail(usize),
 }
 
-/// Windows notifications and Gmail new-mail notices in one list, newest first.
+/// Windows notifications and Gmail new-mail notices in one list, newest first, by category.
 fn notice_rows(st: &State) -> Vec<NoticeRow> {
-    let mut rows: Vec<NoticeRow> = (0..st.notes.len()).map(NoticeRow::Win).chain((0..st.mail_notices.len()).map(NoticeRow::Mail)).collect();
+    let mut rows: Vec<NoticeRow> = vec![];
+    if st.notice_filter != NoticeFilter::Mail {
+        rows.extend((0..st.notes.len()).map(NoticeRow::Win));
+    }
+    if st.notice_filter != NoticeFilter::System {
+        rows.extend((0..st.mail_notices.len()).map(NoticeRow::Mail));
+    }
     rows.sort_by(|a, b| {
         let at = |row: &NoticeRow| match row {
             NoticeRow::Win(i) => st.notes[*i].at,
@@ -276,7 +320,7 @@ fn rows(st: &State, t: Tab) -> usize {
     match t {
         Tab::Stash => st.stash.items.len(),
         Tab::Todo => st.todos.len(),
-        Tab::Notes => st.notes.len() + st.mail_notices.len(),
+        Tab::Notes => notice_rows(st).len(),
     }
 }
 fn row_height(t: Tab) -> f32 {
@@ -389,7 +433,6 @@ pub fn body(ui: &mut Ui) {
                     }
                 }
             }
-            ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
         }
     }
 }

@@ -251,14 +251,14 @@ impl App {
                 self.later(Tick::Save, 500);
                 self.dirty |= topic::NOTES;
             }
-            Act::NotesClear => {
-                self.to.notes(notify::Cmd::Clear);
-                self.st.notes.clear();
-                self.st.mail_notices.clear();
-                self.unsaved.mail_notices = true;
-                self.later(Tick::Save, 500);
-                self.st.toast = None;
-                self.dirty |= topic::NOTES;
+            Act::NotesClear => self.clear_notices(NoticeFilter::All),
+            Act::NoticeFilter(filter) => {
+                self.st.notice_filter = filter;
+                self.dirty |= topic::NOTES | topic::VIEW;
+            }
+            Act::NoticeClearShown => {
+                let filter = self.st.notice_filter;
+                self.clear_notices(filter);
             }
             Act::CopyCode => {
                 if let Some(c) = self.st.code.clone() {
@@ -696,6 +696,38 @@ impl App {
         if self.panel() == Some(&What::Start) {
             self.close(true);
         }
+    }
+    /// Clear all notifications, or only one category shown in Home.
+    fn clear_notices(&mut self, which: NoticeFilter) {
+        match which {
+            NoticeFilter::All => {
+                self.to.notes(notify::Cmd::Clear);
+                self.st.notes.clear();
+                self.st.mail_notices.clear();
+                self.unsaved.mail_notices = true;
+                self.later(Tick::Save, 500);
+                self.st.toast = None;
+            }
+            NoticeFilter::Mail => {
+                self.st.mail_notices.clear();
+                if self.st.toast.as_ref().is_some_and(|t| matches!(t.to, To::Mail(_))) {
+                    self.st.toast = None;
+                }
+                self.unsaved.mail_notices = true;
+                self.later(Tick::Save, 500);
+            }
+            NoticeFilter::System => {
+                let ids: Vec<u32> = self.st.notes.iter().map(|n| n.id).collect();
+                for id in ids {
+                    self.to.notes(notify::Cmd::Remove(id));
+                }
+                self.st.notes.clear();
+                if self.st.toast.as_ref().is_some_and(|t| t.note.aumid != crate::ui::MAIL_AUMID) {
+                    self.st.toast = None;
+                }
+            }
+        }
+        self.dirty |= topic::NOTES | topic::VIEW;
     }
     fn dismiss(&mut self, id: u32) {
         if id != 0 {
