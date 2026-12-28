@@ -895,6 +895,76 @@ pub fn extract_code(subject: &str, text: &str) -> Option<String> {
     None
 }
 
+/// Whether a subject or snippet is worth fetching the whole message for, looking for a code.
+pub fn mentions_verification(subject: &str, text: &str) -> bool {
+    has_strong(subject) || has_code_word(subject) || has_strong(text) || has_code_word(text)
+}
+
+// ---------------------------------------------------------------- Gmail batch
+
+/// Gmail's batch endpoint: several REST calls in one HTTPS round trip.
+pub const BATCH_URL: &str = "https://gmail.googleapis.com/batch/gmail/v1";
+
+/// One call inside a multipart batch response.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BatchPart {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Builds the multipart request for GET calls, in the order given. `Content-ID` is `<itemN>`.
+pub fn batch_body(boundary: &str, paths: &[&str]) -> String {
+    let mut out = String::new();
+    for (i, path) in paths.iter().enumerate() {
+        out.push_str("--");
+        out.push_str(boundary);
+        out.push_str("\r\nContent-Type: application/http\r\nContent-ID: <item");
+        out.push_str(&i.to_string());
+        out.push_str(">\r\n\r\nGET ");
+        out.push_str(path);
+        out.push_str(" HTTP/1.1\r\n\r\n");
+    }
+    out.push_str("--");
+    out.push_str(boundary);
+    out.push_str("--\r\n");
+    out
+}
+
+fn batch_boundary(content_type: &str) -> Option<String> {
+    content_type.split(';').find_map(|p| {
+        let p = p.trim();
+        p.strip_prefix("boundary=").map(|b| b.trim().trim_matches('"').to_string()).filter(|b| !b.is_empty())
+    })
+}
+
+/// Reads the parts of a `multipart/mixed` batch response, in order. Sub-request failures stay in
+/// their part (for example 404 with a JSON error); the batch itself is still a 200.
+pub fn parse_batch_response(content_type: &str, body: &str) -> Vec<BatchPart> {
+    let Some(boundary) = batch_boundary(content_type) else { return vec![] };
+    let normalized = body.replace("\r\n", "\n");
+    let delimiter = format!("--{boundary}");
+    let mut parts = vec![];
+    for raw in normalized.split(&delimiter) {
+        let seg = raw.trim_start_matches('\n');
+        if seg.is_empty() || seg.starts_with("--") {
+            continue;
+        }
+        // Outer part headers (Content-Type: application/http, Content-ID) end at the first blank line.
+        let content = match seg.split_once("\n\n") {
+            Some((outer, rest)) if !outer.trim_start().starts_with("HTTP/") => rest.trim_start_matches('\n'),
+            _ => seg,
+        };
+        let (status_line, rest) = content.split_once('\n').unwrap_or((content, ""));
+        if !status_line.starts_with("HTTP/") {
+            continue;
+        }
+        let Some(status) = status_line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()) else { continue };
+        let payload = rest.split_once("\n\n").map_or("", |(_, b)| b).trim_end();
+        parts.push(BatchPart { status, body: payload.to_string() });
+    }
+    parts
+}
+
 // ---------------------------------------------------------------- Gmail sending
 
 /// A raw RFC 5322 message, URL-safe base64 as the Gmail API wants it.
@@ -1064,6 +1134,24 @@ mod tests {
         assert_eq!(extract_code("Your order", "Order 918264 has shipped and will arrive on Tuesday."), None);
         assert_eq!(extract_code("Weekly sale", "Use code SAVE20 for 20% off your next order."), None);
         assert_eq!(extract_code("Your verification code", "Code: 12:45 and 123,456 and 2026."), None);
+    }
+
+    #[test]
+    fn batch_requests_and_responses_keep_their_parts_in_order() {
+        let request = batch_body("smooth_b1", &["/gmail/v1/users/me/labels/INBOX", "/gmail/v1/users/me/messages/abc?format=metadata"]);
+        assert!(request.starts_with("--smooth_b1\r\nContent-Type: application/http\r\nContent-ID: <item0>\r\n\r\nGET /gmail/v1/users/me/labels/INBOX HTTP/1.1\r\n\r\n"));
+        assert!(request.contains("Content-ID: <item1>\r\n\r\nGET /gmail/v1/users/me/messages/abc?format=metadata HTTP/1.1\r\n\r\n--smooth_b1--\r\n"));
+        let response = "--smooth_b1\r\nContent-Type: application/http\r\nContent-ID: <response-item0>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\r\n  \"messagesUnread\": 2055\r\n}\r\n--smooth_b1\r\nContent-Type: application/http\r\nContent-ID: <response-item1>\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"error\":{\"code\":404}}\r\n--smooth_b1--\r\n";
+        let parts = parse_batch_response("multipart/mixed; boundary=smooth_b1", response);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].status, 200);
+        assert_eq!(parse_unread(&parts[0].body), Some(2055));
+        assert_eq!(parts[1].status, 404);
+        assert!(parts[1].body.contains("\"code\":404"));
+        assert_eq!(parse_batch_response("multipart/mixed; boundary=\"smooth_b1\"", response).len(), 2);
+        assert!(parse_batch_response("application/json", "{}").is_empty());
+        assert!(mentions_verification("Security alert", "Use your passcode"));
+        assert!(!mentions_verification("Weekly digest", "Five interesting links"));
     }
 
     #[test]

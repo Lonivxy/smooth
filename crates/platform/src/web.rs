@@ -1,4 +1,6 @@
 //! Fetching documents, and new versions of the program.
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::core::*;
 use windows::Win32::Foundation::E_INVALIDARG;
@@ -30,29 +32,56 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-pub fn get(url: &str) -> Result<String> {
-    fetch(url, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
+/// An HTTPS connection pool for one worker thread. Keeping the WinHTTP session and each host's
+/// connection handle open lets successive requests reuse the TLS connection instead of resolving
+/// DNS and shaking hands again every time. Gmail makes many small requests per refresh, so this
+/// is the difference between seconds and a fraction of a second.
+pub struct Client {
+    // Fields drop in declaration order: connections first, then the session that owns them.
+    connects: RefCell<HashMap<(String, u16), Handle>>,
+    session: Handle,
 }
-/// The server has answered that there is no such thing.
-pub fn missing(e: &Error) -> bool {
-    e.code() == status(404)
-}
-fn status(code: u32) -> HRESULT {
-    HRESULT(0x8019_0000u32 as i32 | code as i32)
-}
-
-/// Not more than about `limit` bytes. `so_far` hears how many there are.
-pub fn fetch(url: &str, limit: usize, so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
-    let r = request("GET", url, &[], None, limit, so_far)?;
-    if r.status != 200 {
-        return Err(Error::new(status(r.status), format!("HTTP {}", r.status)));
+impl Client {
+    pub fn new() -> Result<Client> {
+        let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
+        unsafe {
+            let session = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
+            WinHttpSetTimeouts(session.0, 5000, 5000, 8000, 15000)?;
+            Ok(Client { connects: RefCell::new(HashMap::new()), session })
+        }
     }
-    Ok(r.body)
+
+    /// Any HTTPS request. The body may be JSON or a form; headers are sent as given. Redirects are
+    /// deliberately not followed, so a bearer token never travels to wherever a redirect points.
+    pub fn request(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, limit: usize, mut so_far: impl FnMut(usize)) -> Result<HttpResponse> {
+        unsafe {
+            let (host, port, host_h, path) = parse_https(url, method)?;
+            let key = (host, port);
+            let mut attempt = |client: &Client, fresh: bool| -> Result<HttpResponse> {
+                let connect = {
+                    let mut map = client.connects.borrow_mut();
+                    if fresh {
+                        map.remove(&key);
+                    }
+                    if !map.contains_key(&key) {
+                        let h = Handle::new(WinHttpConnect(client.session.0, &host_h, port, 0))?;
+                        map.insert(key.clone(), h);
+                    }
+                    map[&key].0
+                };
+                send_on(client.session.0, connect, method, &path, headers, body, limit, &mut so_far)
+            };
+            match attempt(self, false) {
+                // A pooled connection can be closed by the server while it sits idle. Retrying an
+                // idempotent GET on a fresh connection is safe; a POST is never sent twice.
+                Err(_) if method == "GET" => attempt(self, true),
+                other => other,
+            }
+        }
+    }
 }
 
-/// Any HTTPS request. The body may be JSON or a form; headers are sent as given. Redirects are
-/// deliberately not followed, so a bearer token never travels to wherever a redirect points.
-pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, limit: usize, mut so_far: impl FnMut(usize)) -> Result<HttpResponse> {
+fn parse_https(url: &str, method: &str) -> Result<(String, u16, HSTRING, HSTRING)> {
     unsafe {
         let wide: Vec<u16> = url.encode_utf16().collect();
         if wide.is_empty() || method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
@@ -64,17 +93,32 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&
         if u.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
             return Err(E_INVALIDARG.into());
         }
-        let host = HSTRING::from_wide(std::slice::from_raw_parts(u.lpszHostName.0, u.dwHostNameLength as usize));
+        let host_slice = std::slice::from_raw_parts(u.lpszHostName.0, u.dwHostNameLength as usize);
+        let host = String::from_utf16_lossy(host_slice);
         // SAFETY: the host pointer lies inside wide, which outlives this block.
         let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
-        let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
-        let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-        WinHttpSetTimeouts(s.0, 5000, 5000, 8000, 15000)?;
-        // No compression: with it, reading fails on some machines, and the documents are small.
-        let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
+        Ok((host, u.nPort, HSTRING::from_wide(host_slice), path))
+    }
+}
+
+/// Sends one request on an already open connection. The request handle is closed when this
+/// returns, while the connection handle stays open for the next request.
+fn send_on(
+    session: *mut c_void,
+    connect: *mut c_void,
+    method: &str,
+    path: &HSTRING,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    limit: usize,
+    so_far: &mut impl FnMut(usize),
+) -> Result<HttpResponse> {
+    unsafe {
         let verb = HSTRING::from(method);
-        let r = Handle::new(WinHttpOpenRequest(c.0, &verb, &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
+        // The session is passed only for timeouts set at creation; requests open on the connection.
+        let _ = session;
+        let r = Handle::new(WinHttpOpenRequest(connect, &verb, path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
         let mut head = String::new();
         for (k, v) in headers {
             if k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
@@ -112,6 +156,32 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&
         }
         Ok(HttpResponse { status: code, body: out })
     }
+}
+
+pub fn get(url: &str) -> Result<String> {
+    fetch(url, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+/// The server has answered that there is no such thing.
+pub fn missing(e: &Error) -> bool {
+    e.code() == status(404)
+}
+fn status(code: u32) -> HRESULT {
+    HRESULT(0x8019_0000u32 as i32 | code as i32)
+}
+
+/// Not more than about `limit` bytes. `so_far` hears how many there are.
+pub fn fetch(url: &str, limit: usize, so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+    let r = request("GET", url, &[], None, limit, so_far)?;
+    if r.status != 200 {
+        return Err(Error::new(status(r.status), format!("HTTP {}", r.status)));
+    }
+    Ok(r.body)
+}
+
+/// One HTTPS request on a fresh session. Workers that send several requests should keep a
+/// [`Client`] instead so their connection is reused.
+pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, limit: usize, so_far: impl FnMut(usize)) -> Result<HttpResponse> {
+    Client::new()?.request(method, url, headers, body, limit, so_far)
 }
 
 /// What follows the host in a URL, as the path of a request: `:port` is dropped, a missing path
@@ -165,7 +235,10 @@ mod tests {
         assert!(matches!(r.status, 400 | 401), "{}", String::from_utf8_lossy(&r.body));
         let text = String::from_utf8_lossy(&r.body);
         assert!(text.contains("invalid_client") || text.contains("invalid_grant") || text.contains("invalid_request"), "{text}");
-        let r = request("GET", "https://gmail.googleapis.com/gmail/v1/users/me/profile", &[("Accept", "application/json")], None, 1 << 20, |_| {}).unwrap();
-        assert_eq!(r.status, 401);
+        let client = Client::new().unwrap();
+        for _ in 0..2 {
+            let r = client.request("GET", "https://gmail.googleapis.com/gmail/v1/users/me/profile", &[("Accept", "application/json")], None, 1 << 20, |_| {}).unwrap();
+            assert_eq!(r.status, 401);
+        }
     }
 }

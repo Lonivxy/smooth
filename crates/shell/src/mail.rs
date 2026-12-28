@@ -116,7 +116,7 @@ pub fn start(link: &Link) -> MailService {
     let cancel = Arc::new(AtomicBool::new(false));
     let (link, flag) = (link.clone(), cancel.clone());
     thread("mail", move || {
-        let mut w = Worker { link, vault: load_vault(), cancel: flag, code_memo: HashMap::new() };
+        let mut w = Worker { link, vault: load_vault(), cancel: flag, code_memo: HashMap::new(), summary_memo: HashMap::new(), http: os::web::Client::new().ok() };
         w.run(rx);
     });
     MailService { tx, cancel }
@@ -128,6 +128,10 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     /// Message id → verification code, or `None` when the whole message was checked and had none.
     code_memo: HashMap<String, Option<String>>,
+    /// Message id → metadata row, so polls and category switches only fetch new messages.
+    summary_memo: HashMap<String, m::MailSummary>,
+    /// Kept open so Gmail requests reuse one TLS connection. `None` falls back to one-off requests.
+    http: Option<os::web::Client>,
 }
 
 impl Worker {
@@ -142,6 +146,25 @@ impl Worker {
     }
     fn status(&self) {
         self.event(MailEvent::Status { configured: self.configured(), signed_in: self.signed_in(), email: self.vault.email.clone() });
+    }
+    fn https(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<(u32, String), String> {
+        let r = match &self.http {
+            Some(c) => c.request(method, url, headers, body, 4 << 20, |_| {}),
+            None => os::web::request(method, url, headers, body, 4 << 20, |_| {}),
+        };
+        match r {
+            Ok(r) => Ok((r.status, String::from_utf8_lossy(&r.body).into_owned())),
+            Err(e) => Err(format!("Google could not be reached. {}", e.message())),
+        }
+    }
+    fn profile(&self, access: &str) -> Result<String, String> {
+        let auth = format!("Bearer {access}");
+        let url = format!("{}/profile", m::API_BASE);
+        let (status, body) = self.https("GET", &url, &[("Authorization", &auth), ("Accept", "application/json")], None)?;
+        if !(200..300).contains(&status) {
+            return Err(m::friendly_error(status as u16, &body));
+        }
+        m::parse_profile_email(&body).ok_or_else(|| "Google did not say which Gmail account signed in.".to_string())
     }
     fn logout(&mut self) -> Result<(), String> {
         self.vault.refresh_token.clear();
@@ -161,6 +184,7 @@ impl Worker {
                 Cmd::Send { to, subject, body, thread_id, in_reply_to, references } => self.send(crate::mail::SendArgs { to, subject, body, thread_id, in_reply_to, references }),
                 Cmd::Logout => {
                     self.code_memo.clear();
+                    self.summary_memo.clear();
                     if let Err(e) = self.logout() {
                         self.event(MailEvent::Inbox { generation: 0, items: vec![], unread: 0, codes: vec![], error: Some(e) });
                     }
@@ -171,6 +195,7 @@ impl Worker {
                     let _ = std::fs::remove_file(vault_path());
                     self.vault = Vault::default();
                     self.code_memo.clear();
+                    self.summary_memo.clear();
                     self.status();
                     self.event(MailEvent::LoggedOut);
                 }
@@ -207,7 +232,7 @@ impl Worker {
         }
     }
 
-    fn oauth(&self, client_id: &str, client_secret: &str) -> Result<(String, String, Option<i64>, String), String> {
+    fn oauth(&mut self, client_id: &str, client_secret: &str) -> Result<(String, String, Option<i64>, String), String> {
         let mut state_bytes = [0u8; 24];
         let mut verifier_bytes = [0u8; 48];
         os::vault::random(&mut state_bytes).map_err(|_| "Windows could not generate a sign-in state.".to_string())?;
@@ -228,7 +253,7 @@ impl Worker {
         // Exchange the code for tokens.
         let form =
             m::form(&[("grant_type", "authorization_code"), ("code", &code), ("client_id", client_id), ("client_secret", client_secret), ("redirect_uri", &redirect), ("code_verifier", &verifier)]);
-        let (status, body) = https("POST", m::TOKEN_URL, &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")], Some(form.as_bytes()))?;
+        let (status, body) = self.https("POST", m::TOKEN_URL, &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")], Some(form.as_bytes()))?;
         if !(200..300).contains(&status) {
             return Err(m::friendly_error(status as u16, &body));
         }
@@ -238,7 +263,7 @@ impl Worker {
             .refresh_token
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Google did not return a refresh token. Remove Smooth from your Google account's third-party access and sign in again.".to_string())?;
-        let email = gmail_profile(&access)?;
+        let email = self.profile(&access)?;
         Ok((access, refresh, reply.expires_in, email))
     }
 
@@ -253,7 +278,7 @@ impl Worker {
             return Err("Google sign-in expired. Sign in again.".into());
         }
         let form = m::form(&[("grant_type", "refresh_token"), ("refresh_token", &self.vault.refresh_token), ("client_id", &self.vault.client_id), ("client_secret", &self.vault.client_secret)]);
-        let (status, body) = https("POST", m::TOKEN_URL, &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")], Some(form.as_bytes()))?;
+        let (status, body) = self.https("POST", m::TOKEN_URL, &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")], Some(form.as_bytes()))?;
         if !(200..300).contains(&status) {
             let e = m::friendly_error(status as u16, &body);
             let parsed = m::parse_token_reply(&body);
@@ -275,26 +300,32 @@ impl Worker {
         Ok(access)
     }
 
-    /// An authorized JSON request. Refreshes once on 401 and returns the body of a 2xx answer.
-    fn api(&mut self, method: &str, url: &str, json: Option<&str>) -> Result<String, String> {
+    /// An authorized request with an explicit content type. Refreshes once on 401 and returns the
+    /// body of a 2xx answer.
+    fn api_with(&mut self, method: &str, url: &str, content_type: Option<&str>, body: Option<&str>) -> Result<String, String> {
         for attempt in 0..2 {
             let token = self.token(attempt > 0)?;
             let auth = format!("Bearer {token}");
             let mut headers = vec![("Authorization", auth.as_str()), ("Accept", "application/json")];
-            if json.is_some() {
-                headers.push(("Content-Type", "application/json"));
+            if let Some(ct) = content_type {
+                headers.push(("Content-Type", ct));
             }
-            let (status, body) = https(method, url, &headers, json.map(str::as_bytes))?;
+            let (status, answer) = self.https(method, url, &headers, body.map(str::as_bytes))?;
             if status == 401 && attempt == 0 {
                 self.vault.access_token.clear();
                 continue;
             }
             if (200..300).contains(&status) {
-                return Ok(body);
+                return Ok(answer);
             }
-            return Err(m::friendly_error(status as u16, &body));
+            return Err(m::friendly_error(status as u16, &answer));
         }
         Err("Google sign-in expired. Sign in again.".into())
+    }
+
+    /// An authorized JSON request.
+    fn api(&mut self, method: &str, url: &str, json: Option<&str>) -> Result<String, String> {
+        self.api_with(method, url, json.map(|_| "application/json"), json)
     }
 
     /// Marks every unread conversation in Inbox as read. Gathers the unread ids page by page and
@@ -342,6 +373,7 @@ impl Worker {
             }
         }
         self.code_memo.clear();
+        self.summary_memo.clear();
         self.event(MailEvent::MarkedRead { error: None });
     }
 
@@ -363,44 +395,94 @@ impl Worker {
             Ok(v) => v,
             Err(e) => return fail(self, generation, e),
         };
-        let ids = m::parse_list_ids(&list);
-        let label_url = format!("{}/labels/INBOX", m::API_BASE);
-        let unread = self.api("GET", &label_url, None).ok().and_then(|v| m::parse_unread(&v)).unwrap_or(0);
-        let mut items = Vec::with_capacity(ids.len());
-        for id in ids.iter().take(m::LIST_MOST) {
-            let id = m::url_encode(id);
-            let url = format!("{m}/messages/{id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date", m = m::API_BASE);
+        let ids: Vec<String> = m::parse_list_ids(&list).into_iter().take(m::LIST_MOST).collect();
+        if self.summary_memo.len() > 400 {
+            self.summary_memo.clear();
+        }
+        let missing: Vec<String> = ids.iter().filter(|id| !self.summary_memo.contains_key(*id)).cloned().collect();
+        let mut unread: Option<u32> = None;
+        // New rows and the Inbox unread count travel together in one multipart batch request.
+        if !missing.is_empty() {
+            let boundary = format!("smooth_{}_{}", now(), generation);
+            let mut paths: Vec<String> = Vec::with_capacity(missing.len() + 1);
+            paths.push("/gmail/v1/users/me/labels/INBOX".to_string());
+            for id in &missing {
+                paths.push(format!("/gmail/v1/users/me/messages/{}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date", m::url_encode(id)));
+            }
+            let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let body = m::batch_body(&boundary, &refs);
+            let ct = format!("multipart/mixed; boundary={boundary}");
+            match self.api_with("POST", m::BATCH_URL, Some(&ct), Some(&body)) {
+                Ok(answer) => {
+                    let parts = m::parse_batch_response(&ct, &answer);
+                    if let Some(first) = parts.first().filter(|p| p.status == 200) {
+                        unread = m::parse_unread(&first.body);
+                    }
+                    for (i, id) in missing.iter().enumerate() {
+                        if let Some(part) = parts.get(i + 1).filter(|p| p.status == 200) {
+                            if let Some(s) = m::parse_summary(&part.body) {
+                                self.summary_memo.insert(id.clone(), s);
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    if self.vault.refresh_token.is_empty() {
+                        return fail(self, generation, "Google sign-in expired. Sign in again.".into());
+                    }
+                    // The batch did not work; direct requests below either recover or report why.
+                }
+            }
+        }
+        // Direct requests only for what the batch could not bring (normally nothing).
+        let mut direct_error: Option<String> = None;
+        for id in &missing {
+            if self.summary_memo.contains_key(id) {
+                continue;
+            }
+            let url = format!("{}/messages/{}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date", m::API_BASE, m::url_encode(id));
             match self.api("GET", &url, None) {
                 Ok(v) => {
                     if let Some(s) = m::parse_summary(&v) {
-                        items.push(s);
+                        self.summary_memo.insert(id.clone(), s);
                     }
                 }
                 Err(e) => {
                     if self.vault.refresh_token.is_empty() {
                         return fail(self, generation, e);
                     }
+                    direct_error = Some(e);
+                    break;
                 }
             }
+        }
+        if unread.is_none() {
+            let url = format!("{}/labels/INBOX", m::API_BASE);
+            if let Ok(v) = self.api("GET", &url, None) {
+                unread = m::parse_unread(&v);
+            }
+        }
+        let items: Vec<m::MailSummary> = ids.iter().filter_map(|id| self.summary_memo.get(id).cloned()).collect();
+        if let (Some(e), true) = (direct_error, items.is_empty()) {
+            return fail(self, generation, e);
         }
         let lost = self.vault.refresh_token.is_empty();
         if lost {
             self.status();
         }
+        let unread = unread.unwrap_or(0);
         let codes = if lost { vec![] } else { self.codes_for(&items, unread) };
         self.event(MailEvent::Inbox { generation, items, unread, codes, error: if lost { Some("Google sign-in expired. Sign in again.".into()) } else { None } });
     }
 
-    /// Verification codes in recent unread mail. The snippet is checked first; up to three full
-    /// messages per refresh are fetched when the snippet does not carry the code. Results are
-    /// remembered per message id so a refresh is cheap.
+    /// Verification codes in recent unread mail. The snippet settles most messages; only when it
+    /// mentions verification wording and carries no code is the full message fetched (at most two
+    /// per refresh), and the answer is remembered per message id across polls and category tabs.
     fn codes_for(&mut self, items: &[m::MailSummary], unread: u32) -> Vec<m::MailCode> {
         if unread == 0 {
             self.code_memo.clear();
             return vec![];
         }
-        let ids: std::collections::HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
-        self.code_memo.retain(|k, _| ids.contains(k.as_str()));
         if self.code_memo.len() > 240 {
             self.code_memo.clear();
         }
@@ -435,7 +517,8 @@ impl Worker {
             self.code_memo.insert(item.id.clone(), Some(code.clone()));
             return Some(code);
         }
-        if *fetched >= 3 {
+        // Do not fetch whole newsletters and receipts: only mail that talks about a code.
+        if *fetched >= 2 || !m::mentions_verification(&item.subject, &item.snippet) {
             return None;
         }
         *fetched += 1;
@@ -470,7 +553,11 @@ impl Worker {
         };
         // Reading it marks it read; a failure here must not stop it from being shown.
         let modify = format!("{}/messages/{}/modify", m::API_BASE, m::url_encode(id));
-        let _ = self.api("POST", &modify, Some(r#"{"removeLabelIds":["UNREAD"]}"#));
+        if self.api("POST", &modify, Some(r#"{"removeLabelIds":["UNREAD"]}"#)).is_ok() {
+            if let Some(row) = self.summary_memo.get_mut(id) {
+                row.unread = false;
+            }
+        }
         self.event(MailEvent::Message { generation, message: Some(Box::new(msg)), error: None });
     }
 
@@ -511,23 +598,6 @@ pub struct SendArgs {
 }
 
 const CANCELLED: &str = "__cancelled__";
-
-fn https(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<(u32, String), String> {
-    match os::web::request(method, url, headers, body, 4 << 20, |_| {}) {
-        Ok(r) => Ok((r.status, String::from_utf8_lossy(&r.body).into_owned())),
-        Err(e) => Err(format!("Google could not be reached. {}", e.message())),
-    }
-}
-
-fn gmail_profile(access: &str) -> Result<String, String> {
-    let auth = format!("Bearer {access}");
-    let url = format!("{}/profile", m::API_BASE);
-    let (status, body) = https("GET", &url, &[("Authorization", &auth), ("Accept", "application/json")], None)?;
-    if !(200..300).contains(&status) {
-        return Err(m::friendly_error(status as u16, &body));
-    }
-    m::parse_profile_email(&body).ok_or_else(|| "Google did not say which Gmail account signed in.".to_string())
-}
 
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
