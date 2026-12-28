@@ -1091,7 +1091,16 @@ impl App {
             }
         };
         match k {
-            Key::Win => toggle(self, What::Start, true),
+            Key::Win => {
+                let was_open = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Start) && !self.soft;
+                toggle(self, What::Start, true);
+                let now_open = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Start) && !self.soft;
+                if !was_open && now_open {
+                    // Windows occasionally lets its own Start menu slip in front on the same
+                    // keypress; a short watch takes focus back for Smooth's Start.
+                    self.watch_start();
+                }
+            }
             Key::Search => toggle(self, What::Start, false),
             Key::Clips => toggle(self, What::Clips, false),
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),

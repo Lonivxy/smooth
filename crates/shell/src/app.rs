@@ -84,6 +84,8 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    /// After Win opened Start, take focus back if the native Start menu raced in front.
+    StartGuard,
 }
 
 struct TrayMenu {
@@ -236,6 +238,8 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Checks left to make sure Smooth's Start keeps focus after Win opens it.
+    start_guard: u8,
     quit: bool,
 }
 
@@ -337,6 +341,7 @@ impl App {
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            start_guard: 0,
             quit: false,
         };
         a.tidy();
@@ -390,6 +395,12 @@ impl App {
     }
     pub fn waiting(&self, t: Tick) -> bool {
         self.timers.iter().any(|x| x.0 == t)
+    }
+    /// Opens a short watch after Win opens Start: if the Windows shell raced its own Start menu
+    /// in front, focus is taken back for Smooth's panel on one of the next checks.
+    pub fn watch_start(&mut self) {
+        self.start_guard = 8;
+        self.after(Tick::StartGuard, 35);
     }
 
     pub fn main_loop(&mut self) {
@@ -734,6 +745,24 @@ impl App {
                 }
             }
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::StartGuard => {
+                let start_open = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Start) && !self.soft;
+                if should_take_start_back(start_open, self.screens.iter().any(|s| s.input == wins::foreground()), wins::shell_overlay(wins::foreground())) {
+                    // The Windows shell raced our mask key and put its own Start in front. Giving
+                    // Smooth's Start the foreground again dismisses the native one and keeps the
+                    // keyboard in Smooth's search field, without needing a second Win press.
+                    if let Some(h) = self.shown.panel.as_ref().and_then(|p| self.screen(p.monitor)).map(|s| s.input) {
+                        win::focus(h);
+                        self.dirty |= topic::VIEW;
+                    }
+                }
+                if self.start_guard > 0 {
+                    self.start_guard -= 1;
+                    if self.start_guard > 0 && start_open {
+                        self.after(Tick::StartGuard, 45);
+                    }
+                }
+            }
         }
     }
 
@@ -2527,6 +2556,11 @@ fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: 
     enabled && (covered && front_is_game || was_game && front_is_shell_overlay)
 }
 
+/// After Win opened Smooth's Start, should focus be taken back from a native shell overlay?
+fn should_take_start_back(start_open: bool, front_is_ours: bool, front_is_shell_overlay: bool) -> bool {
+    start_open && !front_is_ours && front_is_shell_overlay
+}
+
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
@@ -2546,6 +2580,14 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_guard_only_takes_focus_back_from_native_shell_over_overlay_smooth_start() {
+        assert!(should_take_start_back(true, false, true));
+        assert!(!should_take_start_back(false, false, true));
+        assert!(!should_take_start_back(true, true, true));
+        assert!(!should_take_start_back(true, false, false));
+    }
 
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {
