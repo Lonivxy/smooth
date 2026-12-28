@@ -840,10 +840,10 @@ impl Surface {
             if !into.is_zero() {
                 let (ax, ay) = self.glass.anchor();
                 for v in [&next.root, &next.above] {
-                    fade(v, Some(0.0), 1.0, into, out.mul_f32(0.5))?;
+                    fade(v, Some(0.0), 1.0, into, out.mul_f32(0.25))?;
                     // It opens up together with the glass.
                     v.SetCenterPoint(Vector3 { X: next.size.w * ax, Y: next.size.h * ay, Z: 0.0 })?;
-                    zoom(v, Some(0.95), 1.0, into * 3)?;
+                    zoom(v, Some(0.975), 1.0, into.mul_f32(1.6))?;
                 }
             }
             let was = std::mem::replace(&mut self.page, next);

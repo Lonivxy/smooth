@@ -10,6 +10,7 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::*;
 pub enum Value {
     F32(f32),
     U32(u32),
+    Bool(bool),
 }
 
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
@@ -20,6 +21,16 @@ pub struct Effect {
 }
 
 impl Effect {
+    pub fn gamma(source: IGraphicsEffectSource, amplitude: f32, exponent: f32) -> IGraphicsEffect {
+        use Value::{Bool, F32};
+        // Direct2D: amplitude, exponent, offset, disabled, for RGBA; then clamp.
+        let mut values = Vec::with_capacity(17);
+        for _ in 0..3 {
+            values.extend([F32(amplitude), F32(exponent), F32(0.0), Bool(false)]);
+        }
+        values.extend([F32(1.0), F32(1.0), F32(0.0), Bool(true), Bool(true)]);
+        Effect { id: CLSID_D2D1GammaTransfer, values, source }.into()
+    }
     pub fn saturation(source: IGraphicsEffectSource, amount: f32) -> IGraphicsEffect {
         Effect { id: CLSID_D2D1Saturation, values: vec![Value::F32(amount)], source }.into()
     }
@@ -52,6 +63,7 @@ impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
         match self.values.get(i as usize) {
             Some(Value::F32(v)) => PropertyValue::CreateSingle(*v)?.cast(),
             Some(Value::U32(v)) => PropertyValue::CreateUInt32(*v)?.cast(),
+            Some(Value::Bool(v)) => PropertyValue::CreateBoolean(*v)?.cast(),
             None => Err(E_INVALIDARG.into()),
         }
     }

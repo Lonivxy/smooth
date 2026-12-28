@@ -277,13 +277,21 @@ impl Caret {
 /// How far the pointer reaches: icons near it grow. One per bar.
 pub struct Lens {
     pub props: CompositionPropertySet,
+    glide: ScalarKeyFrameAnimation,
+    curve: CubicBezierEasingFunction,
+    last: Cell<Option<f32>>,
 }
 impl Lens {
     pub fn new(gfx: &Gfx) -> Result<Lens> {
         let props = gfx.compositor.CreatePropertySet()?;
         props.InsertScalar(h!("x"), 0.0)?;
         props.InsertScalar(h!("k"), 0.0)?;
-        Ok(Lens { props })
+        // Reuse one short interpolation. A new target starts at the presented
+        // position, so a fast pointer can't teleport the lens between icons.
+        let glide = gfx.compositor.CreateScalarKeyFrameAnimation()?;
+        glide.SetDuration(span(Duration::from_millis(54)))?;
+        let curve = gfx.compositor.CreateCubicBezierEasingFunction(v2(0.23, 0.62), v2(0.38, 1.0))?;
+        Ok(Lens { props, glide, curve, last: Cell::new(None) })
     }
     /// Let a visual centred at `x` (in the lens' coordinates) grow up to `max` times.
     pub fn attach(&self, v: &Visual, reach: f32, max: f32) -> Result<()> {
@@ -295,14 +303,22 @@ impl Lens {
         e.SetScalarParameter(h!("m"), max - 1.0)?;
         v.StartAnimation(h!("Scale"), &e)
     }
+    pub fn enter(&self, x: f32) -> Result<()> {
+        self.last.set(Some(x));
+        put(&self.props, h!("x"), x)
+    }
     pub fn follow(&self, x: f32) -> Result<()> {
-        self.props.InsertScalar(h!("x"), x)
+        if self.last.replace(Some(x)) == Some(x) {
+            return Ok(());
+        }
+        self.glide.InsertKeyFrameWithEasingFunction(1.0, x, &self.curve)?;
+        self.props.StartAnimation(h!("x"), &self.glide)
     }
     /// 1 while the pointer is over the bar, 0 otherwise.
     pub fn strength(&self, k: f32, time: Duration) -> Result<()> {
         let c = self.props.Compositor()?;
         let a = c.CreateScalarKeyFrameAnimation()?;
-        a.InsertKeyFrame(1.0, k)?;
+        a.InsertKeyFrameWithEasingFunction(1.0, k, &self.curve)?;
         a.SetDuration(span(time.max(Duration::from_millis(1))))?;
         self.props.StartAnimation(h!("k"), &a)
     }

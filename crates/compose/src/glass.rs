@@ -7,7 +7,7 @@ use crate::gfx::Gfx;
 use smooth_motion::{Animated, Spring};
 use smooth_shapes::color::{Color, Palette};
 use smooth_shapes::{rect, Rect};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -41,6 +41,14 @@ pub struct GlassStyle {
     pub backdrop: Backdrop,
     pub shadow: CompositionNineGridBrush,
     pub shadow_reach: f32,
+    // Reuse immutable brushes across all islands and transient panels on this screen.
+    material: OnceCell<Material>,
+}
+
+struct Material {
+    background: CompositionBrush,
+    tint: CompositionLinearGradientBrush,
+    edges: [CompositionLinearGradientBrush; 2],
 }
 
 impl GlassStyle {
@@ -55,7 +63,47 @@ impl GlassStyle {
         let nine = gfx.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
         nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach })
+        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, material: OnceCell::new() })
+    }
+
+    fn material(&self, c: &Compositor, p: &Palette) -> Result<&Material> {
+        if let Some(m) = self.material.get() {
+            return Ok(m);
+        }
+        let solid = || c.CreateColorBrushWithColor(ui_color(p.solid))?.cast::<CompositionBrush>();
+        let source = match &self.backdrop {
+            Backdrop::Live => c.CreateHostBackdropBrush().and_then(|b| b.cast()).or_else(|_| solid())?,
+            Backdrop::Wallpaper(b) => b.clone(),
+            Backdrop::Solid => solid()?,
+        };
+        let filter = || -> Result<CompositionBrush> {
+            let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
+            let mut input = src.cast::<IGraphicsEffectSource>()?;
+            if p.dark {
+                input = Effect::gamma(input, Palette::GLASS_GAIN, Palette::GLASS_POWER).cast()?;
+            }
+            let fx = Effect::saturation(input, if p.dark { 1.55 } else { 1.35 });
+            let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
+            brush.SetSourceParameter(h!("behind"), &source)?;
+            brush.cast()
+        };
+        let mut body = p.glass_body();
+        let background = if matches!(self.backdrop, Backdrop::Solid) {
+            source
+        } else {
+            filter().unwrap_or_else(|_| {
+                // Without highlight compression, protect text on a white desktop.
+                if p.dark {
+                    for (_, color) in &mut body {
+                        color.a = color.a.max(0.70);
+                    }
+                }
+                source
+            })
+        };
+        let tint = gradient(c, &body, false)?;
+        let edges = [gradient(c, &p.glass_edge(true), true)?, gradient(c, &p.glass_edge(false), true)?];
+        Ok(self.material.get_or_init(|| Material { background, tint, edges }))
     }
 }
 
@@ -91,6 +139,7 @@ pub struct Glass {
     pub root: ContainerVisual,
     props: CompositionPropertySet,
     backdrop: SpriteVisual,
+    wall_center: SpriteVisual,
     tint: SpriteVisual,
     shadow: SpriteVisual,
     rim: ShapeVisual,
@@ -109,6 +158,19 @@ pub struct Glass {
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
+pub const RIM_REST: f32 = 0.78;
+pub const RIM_WIDTH: f32 = 4.0;
+
+fn gradient(c: &Compositor, stops: &[(f32, Color)], diagonal: bool) -> Result<CompositionLinearGradientBrush> {
+    let brush = c.CreateLinearGradientBrush()?;
+    brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+    brush.SetEndPoint(Vector2 { X: if diagonal { 1.0 } else { 0.0 }, Y: 1.0 })?;
+    let colors = brush.ColorStops()?;
+    for &(offset, color) in stops {
+        colors.Append(&c.CreateColorGradientStopWithOffsetAndColor(offset, ui_color(color))?)?;
+    }
+    Ok(brush)
+}
 
 impl Glass {
     pub fn new(gfx: &Rc<Gfx>, overlay: (f32, f32)) -> Result<Glass> {
@@ -138,25 +200,40 @@ impl Glass {
         let body = c.CreateContainerVisual()?;
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+        let inset = |d: f32| -> Result<CompositionRoundedRectangleGeometry> {
+            let line = c.CreateRoundedRectangleGeometry()?;
+            let w = d * 2.0;
+            line.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector2(g.px - g.w * g.ax + {d}, g.py - g.h * g.ay + {d})")))?)?;
+            line.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(Max(g.w - {w}, 0), Max(g.h - {w}, 0))")))?)?;
+            let q = format!("Max(Min(g.r, Min(g.w, g.h) / 2) - {d}, 0)");
+            line.StartAnimation(h!("CornerRadius"), &expr(&HSTRING::from(format!("Vector2({q}, {q})")))?)?;
+            Ok(line)
+        };
         let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
         for v in [&backdrop, &tint] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
         }
+        // On wallpaper the outer few pixels sample a magnified copy. Both samples
+        // share one texture; the full-size centre stays aligned to the desktop.
+        let wall_center = c.CreateSpriteVisual()?;
+        wall_center.SetSize(body.Size()?)?;
+        wall_center.SetClip(&c.CreateGeometricClipWithGeometry(&inset(RIM_WIDTH)?)?)?;
+        wall_center.SetIsVisible(false)?;
+        body.Children()?.InsertAbove(&wall_center, &backdrop)?;
         let content = c.CreateContainerVisual()?;
         body.Children()?.InsertAtTop(&content)?;
         let above = c.CreateContainerVisual()?;
 
         let rim = c.CreateShapeVisual()?;
         rim.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
-        let line = c.CreateRoundedRectangleGeometry()?;
-        line.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
-        line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
-        let shape = c.CreateSpriteShapeWithGeometry(&line)?;
-        shape.SetStrokeThickness(1.0)?;
-        rim.Shapes()?.Append(&shape)?;
+        rim.SetOpacity(RIM_REST)?;
+        for width in [RIM_WIDTH, 1.0] {
+            let shape = c.CreateSpriteShapeWithGeometry(&inset(width / 2.0)?)?;
+            shape.SetStrokeThickness(width)?;
+            rim.Shapes()?.Append(&shape)?;
+        }
 
         let kids = root.Children()?;
         kids.InsertAtTop(&shadow)?;
@@ -169,6 +246,7 @@ impl Glass {
             root,
             props,
             backdrop,
+            wall_center,
             tint,
             shadow,
             rim,
@@ -203,22 +281,8 @@ impl Glass {
 
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         let c = &self.gfx.compositor;
-        match &s.backdrop {
-            Backdrop::Live => {
-                if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back.
-                    let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
-                    let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
-                    brush.SetSourceParameter(h!("behind"), &behind)?;
-                    self.backdrop.SetBrush(&brush)?;
-                } else {
-                    self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
-                }
-            }
-            Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
-            Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
-        }
+        let material = s.material(c, p)?;
+        self.backdrop.SetBrush(&material.background)?;
         if let Some(f) = &*self.frost.borrow() {
             let live = matches!(s.backdrop, Backdrop::Live);
             if live {
@@ -229,30 +293,31 @@ impl Glass {
             }
             f.SetIsVisible(live)?;
         }
-        // The wallpaper is drawn as if the sprite were the whole screen.
+        // Anchor the magnification at the moving centre of the glass.
         let expr = |e: &HSTRING| self.expr(e);
-        if let Backdrop::Wallpaper(_) = s.backdrop {
-            self.backdrop.StopAnimation(h!("Offset"))?;
+        self.wall_center.SetIsVisible(matches!(s.backdrop, Backdrop::Wallpaper(_)))?;
+        if let Backdrop::Wallpaper(_) = &s.backdrop {
+            self.wall_center.SetBrush(&material.background)?;
+            self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(-0.20 * (g.px + g.w * (0.5 - g.ax)), -0.20 * (g.py + g.h * (0.5 - g.ay)), 0)"))?)?;
             self.backdrop.StopAnimation(h!("Size"))?;
-            self.backdrop.SetOffset(Vector3::default())?;
-            self.backdrop.SetSize(self.rim.Size()?)?;
+            let size = self.rim.Size()?;
+            self.backdrop.SetSize(Vector2 { X: size.X * 1.2, Y: size.Y * 1.2 })?;
         } else {
+            self.wall_center.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
-        let tint = c.CreateLinearGradientBrush()?;
-        tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
-        self.tint.SetBrush(&tint)?;
-
-        let rim = c.CreateLinearGradientBrush()?;
-        rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
-        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+        let solid = matches!(s.backdrop, Backdrop::Solid);
+        self.tint.SetIsVisible(!solid)?;
+        self.tint.SetBrush(&material.tint)?;
+        for (i, broad) in [(0, true), (1, false)] {
+            let shape = self.rim.Shapes()?.GetAt(i)?.cast::<CompositionSpriteShape>()?;
+            if solid {
+                shape.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(if broad { p.rim.alpha(0.0) } else { p.rim }))?)?;
+            } else {
+                shape.SetStrokeBrush(&material.edges[i as usize])?;
+            }
+        }
 
         self.shadow.SetBrush(&s.shadow)?;
         let r = s.shadow_reach;
@@ -263,6 +328,10 @@ impl Glass {
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
         let s = Vector2 { X: w, Y: h };
         self.rim.SetSize(s)?;
+        self.wall_center.SetSize(s)?;
+        if self.wall_center.IsVisible()? {
+            self.backdrop.SetSize(Vector2 { X: w * 1.2, Y: h * 1.2 })?;
+        }
         self.content.Parent()?.cast::<Visual>()?.SetSize(s)
     }
 
@@ -348,13 +417,15 @@ impl Glass {
         }
         let r = self.target().rect;
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
-        scale(&self.root, None, if down { 0.955 } else { 1.0 }, on, Duration::ZERO)
+        scale(&self.root, None, if down { 0.975 } else { 1.0 }, on, Duration::ZERO)
     }
     /// Rise towards the pointer by `dy` pixels; 0 to lie down again.
     pub fn lift(&self, dy: f32, on: Option<Spring>) -> Result<()> {
         if self.lifted.replace(dy) == dy {
             return Ok(());
         }
+        let time = if on.is_some() { Duration::from_millis(150) } else { Duration::ZERO };
+        fade(&self.rim, None, if dy == 0.0 { RIM_REST } else { 1.0 }, time, Duration::ZERO)?;
         go(&self.root, h!("Offset.Y"), None, dy, on, Duration::ZERO)
     }
     /// The point that stays while the glass grows, for expressions about it.
@@ -368,13 +439,16 @@ impl Glass {
     }
     /// Fade and scale in from the point nearest its owner.
     pub fn pop_in(&self, from: (f32, f32), time: Duration) -> Result<()> {
-        self.show()?;
         if time.is_zero() {
-            return Ok(());
+            return self.show();
         }
+        // Start directly at the entrance keyframes, without first snapping to full size.
+        self.visible.set(true);
+        self.fade_until.set(None);
+        self.root.SetIsVisible(true)?;
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
-        fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
-        zoom(&self.root, Some(0.93), 1.0, time)
+        fade(&self.root, Some(0.0), 1.0, time.mul_f32(0.78), Duration::ZERO)?;
+        zoom(&self.root, Some(0.95), 1.0, time)
     }
     pub fn pop_out(&self, time: Duration) -> Result<()> {
         if time.is_zero() || !self.visible() {
@@ -383,7 +457,7 @@ impl Glass {
         self.visible.set(false);
         self.fade_until.set(Some(Instant::now() + time));
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
-        zoom(&self.root, None, 0.96, time)
+        zoom(&self.root, None, 0.975, time)
     }
     /// On its way out, but still to be seen.
     pub fn leaving(&self) -> bool {
@@ -494,5 +568,34 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
-    c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+    c.CreateCubicBezierEasingFunction(Vector2 { X: 0.23, Y: 0.64 }, Vector2 { X: 0.30, Y: 1.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::WinRT::*;
+
+    #[test]
+    #[ignore = "requires an interactive Windows 11 desktop"]
+    fn live_glass_reuses_the_filtered_backdrop() -> Result<()> {
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue)? };
+        let gfx = Gfx::new()?;
+        let p = Palette::new(true, Color::WHITE, 0.30);
+        let style = GlassStyle::new(&gfx, Backdrop::Live, 1.0, 1.0)?;
+        let first = Glass::new(&gfx, (1600.0, 900.0))?;
+        let second = Glass::new(&gfx, (1600.0, 900.0))?;
+        first.style(&style, &p)?;
+        second.style(&style, &p)?;
+        let brush = first.backdrop.Brush()?.cast::<CompositionEffectBrush>()?;
+        brush.GetSourceParameter(h!("behind"))?.cast::<CompositionBackdropBrush>()?;
+        assert_eq!(first.backdrop.Brush()?, second.backdrop.Brush()?);
+        let lens = crate::parts::Lens::new(&gfx)?;
+        lens.enter(30.0)?;
+        for x in 31..150 {
+            lens.follow(x as f32)?;
+        }
+        Ok(())
+    }
 }

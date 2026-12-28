@@ -236,6 +236,23 @@ impl App {
                 }
             }
 
+            Act::TotpNext => {
+                if !self.st.totp.is_empty() {
+                    self.st.totp_at = (self.st.totp_at + 1) % self.st.totp.len();
+                    self.dirty |= topic::CLOCK;
+                }
+            }
+            Act::TotpUse(i) => {
+                if let Some(code) = self.st.totp.get(i).map(|a| a.code_at(smooth_platform::util::now())) {
+                    self.st.totp_at = i;
+                    self.dirty |= topic::CLOCK;
+                    if self.copy(&code) {
+                        self.close(true);
+                        self.say(tr("Copied"), &code);
+                    }
+                }
+            }
+
             Act::Day(d) => {
                 self.st.day = d;
                 self.dirty |= topic::VIEW;

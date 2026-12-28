@@ -173,15 +173,15 @@ impl Motion {
     }
     /// The pill growing into a panel, an island opening.
     pub fn panel(&self) -> Option<Spring> {
-        self.spring(15.0, 0.78)
+        self.spring(20.0, 0.87)
     }
     /// Shrinking back never overshoots: a bounce on the way out reads as a glitch.
     pub fn retreat(&self) -> Option<Spring> {
-        self.spring(19.0, 1.0)
+        self.spring(26.0, 1.0)
     }
     /// Selection rings, dragged things finding their place, icon magnification.
     pub fn follow(&self) -> Option<Spring> {
-        self.spring(22.0, 0.82)
+        self.spring(29.0, 0.91)
     }
     pub fn content_in(&self) -> Duration {
         self.time(150.0)
@@ -190,12 +190,12 @@ impl Motion {
         self.time(80.0)
     }
     pub fn popover(&self) -> Duration {
-        self.time(140.0)
+        self.time(200.0)
     }
     /// Coming over the edge of the screen. `near` is 1 at the pointer and falls to 0 far from it:
     /// what is close swings the most, so the bar looks fullest where the pointer is.
     pub fn emerge(&self, near: f32) -> Option<Spring> {
-        self.spring(23.0 + 4.0 * near, 0.78 - 0.24 * near)
+        self.spring(24.0 + 4.0 * near, 0.89 - 0.13 * near)
     }
     /// Going back over it.
     pub fn sink(&self) -> Option<Spring> {
@@ -203,11 +203,11 @@ impl Motion {
     }
     /// When the wave that starts at the pointer gets `far` away from it.
     pub fn wave(&self, far: f32) -> Duration {
-        self.time((far / 8.0).clamp(0.0, 120.0))
+        self.time((far / 12.0).clamp(0.0, 70.0))
     }
     /// Something small that was let go, or has just appeared.
     pub fn bounce(&self) -> Option<Spring> {
-        self.spring(25.0, 0.42)
+        self.spring(28.0, 0.69)
     }
     /// What hangs on the pointer swings back.
     pub fn swing(&self) -> Option<Spring> {
@@ -289,6 +289,17 @@ mod tests {
         a.go(mid, 20.0, Some(Spring::new(19.0, 1.0)));
         let (x2, v2) = a.at(mid);
         assert!((x - x2).abs() < 1e-3 && (v - v2).abs() < 1e-2 && v > 0.0);
+    }
+
+    #[test]
+    fn panel_and_pointer_respond_without_a_second_bounce() {
+        let m = Motion::default();
+        let open = m.panel().unwrap();
+        assert!(open.overshoot() < 0.01);
+        assert!(open.sample(0.0, 0.0, 1.0, 0.20).0 > 0.94);
+        assert!(m.retreat().unwrap().sample(1.0, 0.0, 0.0, 0.26).0 < 0.01);
+        assert!(m.follow().unwrap().sample(0.0, 0.0, 1.0, 0.12).0 > 0.89);
+        assert!(m.emerge(1.0).unwrap().overshoot() < 0.03);
     }
 
     #[test]

@@ -227,10 +227,14 @@ impl App {
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).filter(|(s, _)| self.shown.menu.is_none() || *s == Slot::Menu).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
-        if hit == self.hover {
-            if let (true, Some((x, _))) = (over_apps, at) {
+        let entering_apps = over_apps && !matches!(self.hover, Some((w, Slot::Bar(Island::Apps), _)) if w == win);
+        // Keep tracking on the exact event that crosses an icon boundary, too.
+        if over_apps && !entering_apps && self.st.cfg.bar.magnify && !self.motion.reduced {
+            if let Some((x, _)) = at {
                 self.screens[n].lens_to(x);
             }
+        }
+        if hit == self.hover {
             return;
         }
         let was = std::mem::replace(&mut self.hover, hit);
@@ -251,7 +255,7 @@ impl App {
             if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
                 self.screens[n].lift(&self.st, i, true, self.motion);
             }
-            if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
+            if entering_apps && self.st.cfg.bar.magnify && !self.motion.reduced {
                 self.screens[n].magnify(at.map(|a| a.0), self.motion);
             }
         }

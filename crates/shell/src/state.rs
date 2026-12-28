@@ -11,6 +11,7 @@ use smooth_core::release::{Release, Version};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
 use smooth_core::tasks::Task;
+use smooth_core::totp::TotpAccount;
 use smooth_core::usage::Plan;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
@@ -18,7 +19,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Something that can be shown in a piece of glass.
 #[derive(Clone, Debug, PartialEq)]
@@ -196,6 +197,10 @@ pub enum Act {
     NoteDismiss(u32),
     NotesClear,
     CopyCode,
+    /// Show the next 2FA account on the bar.
+    TotpNext,
+    /// Copy a 2FA code from the panel and show its account on the bar.
+    TotpUse(usize),
     Day(Date),
     Month,
     EventDelete(usize),
@@ -312,6 +317,11 @@ impl Update {
     }
 }
 
+/// Where the 2FA accounts live, next to the rest of Smooth's files.
+pub fn totp_path() -> std::path::PathBuf {
+    os::util::data_dir().join("totp.json")
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Code {
     pub digits: String,
@@ -394,6 +404,12 @@ pub struct State {
     /// The threads of T3 Code, once they are known.
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
+    /// Authenticator accounts from `totp.json`, and why they could not be read.
+    pub totp: Vec<TotpAccount>,
+    /// Which account the bar shows.
+    pub totp_at: usize,
+    pub totp_note: Option<String>,
+    pub totp_stamp: Option<SystemTime>,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
@@ -480,6 +496,10 @@ impl State {
             notes_denied: false,
             toast: None,
             code: None,
+            totp: vec![],
+            totp_at: 0,
+            totp_note: None,
+            totp_stamp: None,
             shot: None,
             volume_until: None,
             tray: vec![],
@@ -514,6 +534,31 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+        }
+    }
+    /// Reads `totp.json` again when it is new or changed; `force` ignores the stamp.
+    pub fn reload_totp(&mut self, force: bool) {
+        let path = totp_path();
+        let stamp = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        if !force && stamp == self.totp_stamp {
+            return;
+        }
+        self.totp_stamp = stamp;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match smooth_core::totp::parse_accounts(&text) {
+                Ok(list) => {
+                    self.totp = list;
+                    self.totp_note = None;
+                }
+                Err(e) => {
+                    self.totp = vec![];
+                    self.totp_note = Some(e);
+                }
+            },
+            Err(_) => {
+                self.totp = vec![];
+                self.totp_note = None;
+            }
         }
     }
     pub fn today(&self) -> Date {

@@ -3,6 +3,7 @@
 use crate::state::*;
 use crate::ui::*;
 use crate::{layout, views};
+use smooth_compose::glass::{RIM_REST, RIM_WIDTH};
 use smooth_compose::{Bitmap, Gfx, Painter};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{rgb, Color, Palette};
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
-/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`
+/// `what out.png [light] [en|pl|ru|…] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb] [tint=0.3]`
 /// With an accent the picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
@@ -40,6 +41,10 @@ pub fn run(args: &[String]) -> Result<()> {
         gfx.shared.set_locale(smooth_core::i18n::tag());
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+        if let Some(tint) = val("tint").and_then(|s| s.parse::<f32>().ok()).filter(|t| t.is_finite()) {
+            st.cfg.look.tint = tint.clamp(0.3, 0.95);
+            st.pal = Palette::new(st.pal.dark, st.accent, st.cfg.look.tint);
+        }
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
@@ -394,13 +399,25 @@ fn agent(title: &str, phase: Phase) -> Agent {
     Agent { id: title.into(), title: title.into(), project: "Notes".into(), run: String::new(), phase }
 }
 
+fn demo_backdrop(x: f32) -> Color {
+    rgb(0x3a4a7a).mix(rgb(0xb0688c), x)
+}
+
 fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
     for i in (1..=14).rev() {
         let g = i as f32 * 1.6;
         p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if st.pal.dark { 0.018 } else { 0.007 }));
     }
-    p.fill_gradient(r, radius, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
-    p.stroke(r, radius, 1.0, st.pal.rim);
+    if st.wallpaper.is_none() {
+        // The host backdrop replaces the shadow inside the glass.
+        let sample = |x: f32| st.pal.glass_sample(demo_backdrop(x / p.area().w));
+        p.fill_gradient(r, radius, &[(0.0, sample(r.x)), (0.5, sample(r.cx())), (1.0, sample(r.right()))], true);
+    }
+    p.fill_gradient(r, radius, &st.pal.glass_body(), false);
+    for (width, broad) in [(RIM_WIDTH, true), (1.0, false)] {
+        let edge = st.pal.glass_edge(broad).map(|(pos, c)| (pos, c.alpha(c.a * RIM_REST)));
+        p.stroke_diagonal(r, radius, width, &edge);
+    }
 }
 
 /// One view the way the compositor would show it.
@@ -463,7 +480,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
     let px = gfx.offscreen(pw, ph, scale, |p| {
         match &st.wallpaper {
             Some(b) => p.image(b, p.area(), 0.0, 1.0),
-            None => p.fill_gradient(p.area(), 0.0, &[(0.0, rgb(0x3a4a7a)), (1.0, rgb(0xb0688c))], true),
+            None => p.fill_gradient(p.area(), 0.0, &[(0.0, demo_backdrop(0.0)), (1.0, demo_backdrop(1.0))], true),
         }
         match list.first() {
             None => {
@@ -513,7 +530,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
             }
             None => {
                 st.accent = smooth_core::color::accent(&p.rgba()).unwrap_or(st.accent);
-                p.blur(9);
+                p.blur(4);
             }
         }
         st.wallpaper = Some(Bitmap::new(p.w, p.h, p.bgra));

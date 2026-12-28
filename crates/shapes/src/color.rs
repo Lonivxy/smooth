@@ -137,7 +137,7 @@ pub struct Palette {
     pub on_accent: Color,
     /// Glass tint, top and bottom.
     pub tint: (Color, Color),
-    /// The opaque fallback when Windows' transparency effects are off.
+    /// The opaque fallback while a backdrop is unavailable.
     pub solid: Color,
     pub rim: Color,
     pub good: Color,
@@ -146,18 +146,56 @@ pub struct Palette {
 }
 
 impl Palette {
+    // Compress highlights under white lettering while retaining midtones.
+    // The live compositor and the offscreen renderer use the same curve.
+    pub const GLASS_GAIN: f32 = 0.56;
+    pub const GLASS_POWER: f32 = 0.50;
+
+    pub fn glass_sample(&self, c: Color) -> Color {
+        let channel = |v: f32| if self.dark { Self::GLASS_GAIN * v.powf(Self::GLASS_POWER) } else { v };
+        let (r, g, b) = (channel(c.r), channel(c.g), channel(c.b));
+        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let k = if self.dark { 1.55 } else { 1.35 };
+        let sat = |v: f32| (l + (v - l) * k).clamp(0.0, 1.0);
+        Color { r: sat(r), g: sat(g), b: sat(b), a: c.a }
+    }
+
+    /// A soft reflection above the content area and a cooler return at the foot.
+    /// Keep the reading area dark enough even when the desktop behind it is white.
+    pub fn glass_body(&self) -> [(f32, Color); 6] {
+        let (top, bottom) = self.tint;
+        let light = if self.dark { 0.36 } else { 0.75 };
+        let lift = |c: Color, amount| c.mix(rgb(0xf1f9ff), amount).alpha(c.a);
+        let middle = top.mix(bottom, 0.55);
+        [(0.0, lift(top, light)), (0.05, lift(top, light * 0.20)), (0.16, top), (0.64, middle), (0.94, bottom), (1.0, lift(bottom, light * 0.72))]
+    }
+
+    /// Light comes from the upper left and gathers again on the opposite lip.
+    pub fn glass_edge(&self, broad: bool) -> [(f32, Color); 6] {
+        let white = Color::WHITE;
+        let ice = rgb(0xc9eaff);
+        let shade = rgb(0x162032);
+        if broad {
+            let k = if self.dark { 1.0 } else { 0.68 };
+            [(0.0, white.alpha(0.22 * k)), (0.22, white.alpha(0.045 * k)), (0.43, shade.alpha(0.07)), (0.65, shade.alpha(0.16)), (0.83, ice.alpha(0.04 * k)), (1.0, ice.alpha(0.19 * k))]
+        } else {
+            let k = if self.dark { 0.80 } else { 1.0 };
+            [(0.0, white.alpha(k)), (0.16, white.alpha(k * 0.67)), (0.39, ice.alpha(k * 0.23)), (0.60, white.alpha(k * 0.12)), (0.82, ice.alpha(k * 0.40)), (1.0, white.alpha(k * 0.90))]
+        }
+    }
+
     pub fn new(dark: bool, accent: Color, strength: f32) -> Self {
         let (h, _, _) = accent.hsl();
         let strength = strength.clamp(0.3, 0.95);
         let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) { rgb(0x101014) } else { Color::WHITE };
         if dark {
-            let base = Color::from_hsl(h, 0.16, 0.075);
-            let deep = Color::from_hsl(h, 0.20, 0.055);
+            let base = rgb(0x121824).mix(Color::from_hsl(h, 0.32, 0.10), 0.25);
+            let deep = rgb(0x0c101b).mix(Color::from_hsl(h, 0.31, 0.07), 0.25);
             Self {
                 dark,
                 text: rgb(0xf6f6f8),
-                dim: Color::WHITE.alpha(0.66),
-                faint: Color::WHITE.alpha(0.42),
+                dim: Color::WHITE.alpha(0.88),
+                faint: Color::WHITE.alpha(0.70),
                 card: Color::WHITE.alpha(0.065),
                 track: Color::WHITE.alpha(0.12),
                 well: Color::WHITE.alpha(0.065),
@@ -166,7 +204,7 @@ impl Palette {
                 line: Color::WHITE.alpha(0.09),
                 accent,
                 on_accent,
-                tint: (base.alpha(strength), deep.alpha((strength + 0.08).min(0.97))),
+                tint: (base.alpha(strength), deep.alpha((strength + 0.03).min(0.97))),
                 solid: Color::from_hsl(h, 0.10, 0.09),
                 rim: Color::WHITE.alpha(0.16),
                 good: rgb(0x4ade80),
@@ -208,6 +246,29 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glass_keeps_text_legible_over_opposite_backdrops() {
+        for dark in [true, false] {
+            let behind = if dark { Color::WHITE } else { Color::BLACK };
+            for hue in (0..360).step_by(30) {
+                let p = Palette::new(dark, Color::from_hsl(hue as f32, 0.7, 0.6), 0.30);
+                for (_, tint) in &p.glass_body()[1..5] {
+                    let surface = p.glass_sample(behind).mix(*tint, tint.a);
+                    assert!(p.text.contrast(surface) >= 4.5, "{dark} {hue} {surface:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn clear_glass_preserves_more_of_the_desktop() {
+        let p = Palette::new(true, rgb(0x86bdff), 0.30);
+        assert_eq!(p.tint.0.a, 0.30);
+        let mid = rgb(0x606060);
+        let new = p.glass_sample(mid).mix(p.tint.0, p.tint.0.a);
+        let previous = mid.mix(p.tint.0, 0.66);
+        assert!(new.r > 1.45 * previous.r);
+    }
+
     #[test]
     fn hsl_round_trip() {
         for c in [0x336699, 0xffcc00, 0x10ff80, 0x7f7f7f, 0xd76689] {

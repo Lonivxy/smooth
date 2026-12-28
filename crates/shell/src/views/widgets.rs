@@ -13,6 +13,7 @@ use smooth_platform::wins::Win;
 const PAD: f32 = 18.0;
 const TOP: usize = 6;
 const TRANSPORT: f32 = 44.0;
+const TOTP_ROW: f32 = 48.0;
 /// One window among those of an app.
 pub const PREVIEW: (f32, f32) = (230.0, 170.0);
 
@@ -34,6 +35,11 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
+            Island::Totp => {
+                let n = st.totp.len();
+                let h = PAD * 2.0 + 30.0 + 26.0 + if n == 0 { 170.0 } else { n as f32 * TOTP_ROW };
+                (390.0, h.min(max))
+            }
             Island::Apps => {
                 let n = st.tasks_on(ctx.monitor).len().saturating_sub(ctx.apps).max(1);
                 (n.min(5) as f32 * 84.0 + 24.0, (n.div_ceil(5) as f32 * 86.0 + 24.0).min(max))
@@ -131,6 +137,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
         }
         Island::Ai => limits(ui, a),
+        Island::Totp => totp(ui, a),
         Island::Github => github(ui, a),
         Island::ScreenTime => screen(ui, a),
         Island::Wallpaper => {
@@ -159,6 +166,25 @@ pub fn draw(ui: &mut Ui, w: &What) {
         }
         _ => {}
     }
+}
+
+/// All 2FA accounts at once; a row copies its code and puts that account on the bar.
+fn totp(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let n = st.totp.len();
+    title(ui, &mut a, tr("2FA codes"), &plural(n as u64, "account", "accounts"));
+    if n == 0 {
+        let foot = a.cut_bottom(36.0);
+        a.cut_bottom(10.0);
+        let sub = st.totp_note.clone().unwrap_or_else(|| tr("Add accounts to totp.json").to_string());
+        ui.empty(a, g::KEY, tr("No 2FA accounts"), &sub);
+        let path = totp_path().to_string_lossy().into_owned();
+        ui.button(foot, None, tr("Open totp.json"), Kind::Normal, Act::Reveal(path));
+        return;
+    }
+    ui.text(tr("Click a code to copy it and show it on the bar"), a.cut_top(20.0), 11.5, 400, c.faint);
+    a.cut_top(6.0);
+    ui.out.body = Some((a, n as f32 * TOTP_ROW));
 }
 
 fn big(ui: &mut Ui, a: &mut Rect, v: f32, what: &str) {
@@ -518,6 +544,39 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
 pub fn body(ui: &mut Ui, w: &What) {
     let st = ui.st;
     let mut a = ui.p.area();
+    if *w == What::Widget(Island::Totp) {
+        let c = ui.c;
+        let unix = utc(st);
+        let cur = st.totp_at % st.totp.len().max(1);
+        for (i, acc) in st.totp.iter().enumerate() {
+            let r = a.cut_top(TOTP_ROW);
+            let card = rect(r.x, r.y, r.w, r.h - 6.0);
+            ui.card(card);
+            let active = i == cur;
+            if active {
+                ui.p.fill(rect(card.x, card.y + 9.0, 3.0, card.h - 18.0), 1.5, c.accent);
+            }
+            let code = acc.code_at(unix);
+            let left = acc.left_at(unix);
+            let soon = left <= 5;
+            let mut q = card.inset(14.0, 0.0);
+            ui.right(&format!("{left}s"), rect(q.right() - 38.0, q.y, 36.0, q.h), 11.0, 400, if soon { c.warn } else { c.faint });
+            q.cut_right(42.0);
+            let sc = spaced(&code);
+            let cw = ui.p.measure(&sc, 15.0, 600) + 6.0;
+            ui.right(&sc, rect(q.right() - cw, q.y, cw, q.h), 15.0, 600, if soon { c.warn } else { c.text });
+            q.cut_right(cw + 8.0);
+            ui.text(&acc.name, rect(q.x, q.y, q.w, q.h), 13.0, if active { 600 } else { 400 }, if active { c.text } else { c.dim });
+            let bar = rect(card.x + 14.0, card.bottom() - 5.0, card.w - 28.0, 2.0);
+            ui.p.fill(bar, 1.0, c.track);
+            let frac = left as f32 / acc.period.max(1) as f32;
+            ui.p.fill(rect(bar.x, bar.y, (bar.w * frac).max(2.0), 2.0), 1.0, if soon { c.warn } else { c.accent.alpha(0.75) });
+            let label = format!("{}: {}, {left}s", acc.name, sc);
+            let s = ui.spot(card, &label, 16.0, Act::TotpUse(i));
+            s.detail = tr("Click to copy and show on the bar").to_string();
+        }
+        return;
+    }
     if *w == What::Widget(Island::Ai) {
         let all: Vec<_> = plans(st).cloned().collect();
         for p in &all {

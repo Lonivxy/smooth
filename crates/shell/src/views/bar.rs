@@ -102,6 +102,10 @@ fn detail(st: &State, i: Island) -> String {
             what + &all.join(", ")
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
+        Island::Totp => match st.totp.len() {
+            0 => st.totp_note.clone().unwrap_or_else(|| tr("Add accounts in totp.json").to_string()),
+            n => plural(n as u64, "account", "accounts"),
+        },
         _ => String::new(),
     }
 }
@@ -140,6 +144,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
+        Island::Totp => w("2FA codes"),
         Island::Status | Island::Apps | Island::Tray => None,
     }
 }
@@ -440,9 +445,68 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             f.gap(5.0);
             return;
         }
+        Island::Totp => totp(f, st),
         _ => {}
     }
     f.gap(14.0);
+}
+
+/// The current 2FA codes, one click away from the clipboard.
+fn totp(f: &mut Flow, st: &State) {
+    let c = f.c;
+    let unix = utc(st);
+    f.gap(10.0);
+    if st.totp.is_empty() {
+        f.icon(g::KEY, 14.0, c.dim);
+        f.gap(7.0);
+        f.text(tr("2FA"), 13.0, 600, c.dim);
+        f.gap(5.0);
+        f.icon(g::DOWN, 12.0, c.faint);
+        f.gap(4.0);
+        return;
+    }
+    f.icon(g::KEY, 14.0, c.dim);
+    f.gap(8.0);
+    let many = st.totp.len() > 1;
+    let idx = st.totp_at % st.totp.len();
+    let acc = &st.totp[idx];
+    if many {
+        let from = f.x;
+        f.sized(&format!("{}/{}", idx + 1, st.totp.len()), "00/00", 11.0, 400, c.faint);
+        f.gap(4.0);
+        f.text(&acc.name, 12.5, 400, c.dim);
+        let r = rect(from, 4.0, f.x - from, f.h - 8.0);
+        if let Some(ui) = &mut f.ui {
+            let title = format!("{}: {} ({}/{})", tr("Next 2FA account"), acc.name, idx + 1, st.totp.len());
+            ui.spot(r, &title, 15.0, Act::TotpNext).detail = tr("Click for the next account").to_string();
+        }
+        f.gap(7.0);
+    } else {
+        f.text(&acc.name, 12.5, 400, c.dim);
+        f.gap(7.0);
+    }
+    let from = f.x;
+    let code = acc.code_at(unix);
+    let left = acc.left_at(unix);
+    let soon = left <= 5;
+    f.sized(&spaced(&code), "000 000", 14.0, 600, if soon { c.warn } else { c.text });
+    f.gap(5.0);
+    f.sized(&format!("{left}s"), "30s", 11.5, 400, if soon { c.warn } else { c.dim });
+    let r = rect(from, 4.0, f.x - from, f.h - 8.0);
+    if let Some(ui) = &mut f.ui {
+        let title = format!("{}: {}", acc.name, spaced(&code));
+        let detail = format!("{} · {left}s", tr("Click to copy"));
+        ui.spot(r, &title, 16.0, Act::Copy(code.clone())).detail = detail;
+    }
+    f.gap(3.0);
+    let from = f.x;
+    f.icon(g::DOWN, 12.0, c.faint);
+    let r = rect(from - 3.0, 4.0, f.x - from + 7.0, f.h - 8.0);
+    if let Some(ui) = &mut f.ui {
+        let s = ui.spot(r, tr("Show all 2FA codes"), 15.0, Act::Toggle(What::Widget(Island::Totp)));
+        s.detail = tr("Show all codes").to_string();
+    }
+    f.gap(4.0);
 }
 
 /// Seconds since 1970 in UTC; the state keeps local time.
