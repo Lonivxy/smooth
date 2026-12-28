@@ -249,7 +249,7 @@ fn list_frame(ui: &mut Ui, mut a: Rect) {
     a.cut_top(10.0);
     let go = search.cut_right(40.0);
     search.cut_right(6.0);
-    ui.field(search, Field::MailSearch, "Search mail — press Enter", Some(g::SEARCH), 13.5);
+    ui.field(search, Field::MailSearch, "Search all mail — press Enter", Some(g::SEARCH), 13.5);
     ui.button(go, Some(g::SEARCH), "", Kind::Normal, Act::Submit(Field::MailSearch));
     let foot = a.cut_bottom(24.0);
     a.cut_bottom(4.0);

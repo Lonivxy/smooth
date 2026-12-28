@@ -30,6 +30,8 @@ const LIMIT: usize = 8 << 20;
 pub struct HttpResponse {
     pub status: u32,
     pub body: Vec<u8>,
+    /// The response's Content-Type header (for example the boundary of a multipart batch).
+    pub content_type: String,
 }
 
 /// An HTTPS connection pool for one worker thread. Keeping the WinHTTP session and each host's
@@ -139,6 +141,16 @@ fn send_on(
         WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
         let (mut code, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut code as *mut _ as _), &mut n, std::ptr::null_mut())?;
+        // A batch response's multipart boundary is chosen by the server, so read Content-Type.
+        let mut ctype = String::new();
+        let mut need = 0u32;
+        if WinHttpQueryHeaders(r.0, WINHTTP_QUERY_CONTENT_TYPE, None, None, &mut need, std::ptr::null_mut()).is_err() && need > 0 {
+            let mut buf = vec![0u16; (need as usize).div_ceil(2) + 1];
+            if WinHttpQueryHeaders(r.0, WINHTTP_QUERY_CONTENT_TYPE, None, Some(buf.as_mut_ptr() as *mut _), &mut need, std::ptr::null_mut()).is_ok() {
+                let len = (need as usize / 2).min(buf.len());
+                ctype = String::from_utf16_lossy(&buf[..len]).trim_matches('\0').trim().to_string();
+            }
+        }
         let mut out = vec![];
         let mut b = [0u8; 16384];
         loop {
@@ -154,7 +166,7 @@ fn send_on(
                 break;
             }
         }
-        Ok(HttpResponse { status: code, body: out })
+        Ok(HttpResponse { status: code, body: out, content_type: ctype })
     }
 }
 

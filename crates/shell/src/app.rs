@@ -703,7 +703,7 @@ impl App {
             Tick::Mail => {
                 if self.st.mail.signed_in {
                     self.mail_inbox(false);
-                    self.after(Tick::Mail, 45_000);
+                    self.after(Tick::Mail, 15_000);
                 }
             }
             Tick::Update => {
@@ -1279,7 +1279,7 @@ impl App {
                 self.st.mail.error = None;
                 self.st.mail.notice = Some("Sign-in cancelled".into());
             }
-            MailEvent::Inbox { generation, items, unread, codes, error } => {
+            MailEvent::Inbox { generation, items, unread, codes, new_mail, error } => {
                 let mut fresh: Vec<smooth_core::mail::MailCode> = vec![];
                 {
                     let m = &mut self.st.mail;
@@ -1306,9 +1306,18 @@ impl App {
                         }
                     }
                 }
-                if let Some(c) = fresh.first().filter(|_| !self.quiet() && !self.game) {
-                    let body = format!("{} · Click the code on the bar to copy", c.code);
-                    self.say("Gmail verification code", &body);
+                if !self.quiet() && !self.game {
+                    if let Some(c) = fresh.first() {
+                        let body = format!("{} · Click the code on the bar to copy", c.code);
+                        self.say("Gmail verification code", &body);
+                    } else if let Some(n) = new_mail.first() {
+                        let from = if n.from.is_empty() { n.email.as_str() } else { n.from.as_str() };
+                        let mut body = n.subject.clone();
+                        if new_mail.len() > 1 {
+                            body.push_str(&format!(" (+{} more)", new_mail.len() - 1));
+                        }
+                        self.say(&format!("New mail from {from}"), &body);
+                    }
                 }
             }
             MailEvent::Message { generation, message, error } => {
@@ -1390,7 +1399,7 @@ impl App {
         }
         if after_status.is_some() {
             self.mail_inbox(true);
-            self.later(Tick::Mail, 45_000);
+            self.later(Tick::Mail, 15_000);
         }
         self.dirty |= topic::VIEW | topic::MAIL;
     }
@@ -1961,6 +1970,8 @@ impl App {
                         MailMode::Read => self.set_field(None),
                         MailMode::Compose => self.set_field(None),
                     }
+                    // Opening Gmail checks for new mail at once; cached rows stay visible meanwhile.
+                    self.mail_inbox(true);
                 } else {
                     self.set_field(None);
                     if self.st.mail.loaded && !self.st.mail.configured {

@@ -84,13 +84,14 @@ impl MailFilter {
             MailFilter::Unread => "in:inbox is:unread",
         }
     }
-    /// Search text combined with the view, so a search stays inside the chosen category.
+    /// With search text, Gmail is searched across all mail (not only the selected category), so a
+    /// new message cannot hide behind a tab like Important. Without text the chosen view applies.
     pub fn with_search(self, search: &str) -> String {
         let q = search.trim();
         if q.is_empty() {
             self.query().to_string()
         } else {
-            format!("{} {}", self.query(), q)
+            q.to_string()
         }
     }
 }
@@ -1160,7 +1161,8 @@ mod tests {
         assert_eq!(parse_list_ids(list), vec!["m1", "m2"]);
         assert_eq!(parse_list_page(list).1.as_deref(), Some("page2"));
         assert_eq!(parse_list_page(r#"{"messages":[]}"#).1, None);
-        assert_eq!(MailFilter::Important.with_search(" invoice "), "in:inbox is:important invoice");
+        assert_eq!(MailFilter::Important.with_search(" invoice "), "invoice");
+        assert_eq!(MailFilter::Important.with_search("  "), "in:inbox is:important");
         assert_eq!(MailFilter::Promotions.with_search(""), "in:inbox category:promotions");
         assert_eq!(MailFilter::ALL.len(), 8);
         assert_eq!(parse_unread(r#"{"messagesUnread":7}"#), Some(7));
